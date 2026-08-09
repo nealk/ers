@@ -107,6 +107,8 @@ func (Local) Chmod(path string, mode os.FileMode) error {
 	return os.Chmod(path, mode)
 }
 
+// mkdirAllNoSymlinks creates path while refusing it when the final path is a
+// symlink. Callers use it before creating output files.
 func mkdirAllNoSymlinks(path string) error {
 	if info, err := os.Lstat(path); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {

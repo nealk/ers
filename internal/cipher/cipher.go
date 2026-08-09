@@ -4,7 +4,8 @@
 // File format (all integers big-endian):
 //
 //	4 bytes  magic   "ERS1"
-//	1 byte   version (1 = plain, 2 = original filename embedded)
+//	1 byte   version and flags (low 7 bits: 1 = plain, 2 = original
+//	                         filename embedded; high bit: gzip compressed)
 //	1 byte   suite id
 //	16 bytes scrypt salt
 //	1 byte   scrypt log2(N)
@@ -57,9 +58,13 @@ const (
 	// VersionNamed additionally embeds the original file's base name,
 	// encrypted, immediately after the fixed header fields below.
 	VersionNamed = 2
-	SaltSize     = 16
-	NonceSize    = 12
-	HeaderSize   = len(Magic) + 1 + 1 + SaltSize + 3
+	// versionCompressed marks content chunks that contain a gzip stream.
+	// It is combined with VersionPlain or VersionNamed, preserving the
+	// original format variants while leaving room for future flags.
+	versionCompressed = 1 << 7
+	SaltSize          = 16
+	NonceSize         = 12
+	HeaderSize        = len(Magic) + 1 + 1 + SaltSize + 3
 	// ChunkSize is the plaintext size of each encrypted chunk.
 	ChunkSize = 1 << 20 // 1 MiB
 	// MaxNameLen is the largest original file name ers will embed. The

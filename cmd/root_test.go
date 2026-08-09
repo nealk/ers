@@ -96,6 +96,18 @@ func TestCLIEncryptAndDecryptTogetherRejected(t *testing.T) {
 	}
 }
 
+func TestCLICompressWithoutEncryptRejected(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "file.txt")
+	if err := os.WriteFile(src, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+
+	if err := runCLI(t, "--compress", src, filepath.Join(root, "dst.txt")); err == nil {
+		t.Fatal("expected --compress without --encrypt to be rejected")
+	}
+}
+
 func TestCLIRemoteToRemoteRejected(t *testing.T) {
 	err := runCLI(t, "user@host1:/a", "user@host2:/b")
 	if err == nil {

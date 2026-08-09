@@ -18,6 +18,14 @@ import (
 
 var findAgentSigners = agentSigners
 
+// buildAuthMethods constructs authentication methods in OpenSSH-like order:
+// ssh-agent keys (unless IdentitiesOnly is enabled), configured or default
+// identity files, then password and keyboard-interactive fallbacks.
+//
+// Agent and identity-file keys intentionally share one PublicKeysCallback.
+// The SSH package records attempted methods by method name; separate
+// "publickey" methods could therefore prevent an identity-file key from being
+// tried after an agent key is rejected by the server.
 func buildAuthMethods(cfg *ssh_config.Config, host, user string, opts Options) []ssh.AuthMethod {
 	var methods []ssh.AuthMethod
 	var publicKeySigners []ssh.Signer
@@ -111,8 +119,9 @@ func agentSigners() []ssh.Signer {
 // host. If the config specifies one or more IdentityFile entries for
 // this host, only those are used (matching ssh's behavior of not
 // diluting an explicitly configured identity with unrelated default
-// keys); otherwise it falls back to the conventional default key
-// filenames.
+// keys); otherwise it falls back to conventional default key filenames.
+// It skips duplicate paths and keys with unsafe permissions, and prompts for
+// a passphrase only when a selected private key requires one.
 func identityFileSigners(cfg *ssh_config.Config, host string, opts Options) []ssh.Signer {
 	home, err := os.UserHomeDir()
 	if err != nil {
