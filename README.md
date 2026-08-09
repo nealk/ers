@@ -42,6 +42,7 @@ Flags:
 | `--cypher <name>`   | Cipher to use: `aes128`, `aes256` (default), or `chacha20`         |
 | `--encrypt-names`   | With `--encrypt`, store files under random names and embed the original name (encrypted) in the container; restored automatically on `--decrypt` |
 | `-v`, `--verbose`   | Print each file as it's copied                                     |
+| `-j`, `--threads <n>` | Concurrent file transfers for recursive copies (default: `1`)    |
 
 ### Examples
 
@@ -109,6 +110,8 @@ ers -r user@server:/path/to/destination /path/to/restored --decrypt
 - Whole files are transferred; this is not rsync's block-level delta
   algorithm. ers deliberately does not trust remote size or timestamp
   metadata to decide that a transfer can be skipped.
+- `--threads` parallelizes independent files in recursive transfers. It
+  does not split a single file into concurrent pieces.
 - `-r` never deletes files at the destination that were removed from
   the source.
 - Remote-to-remote copies are not supported; one side must be local.
