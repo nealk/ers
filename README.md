@@ -47,7 +47,7 @@ Flags:
 | `--decrypt`         | Decrypt the file(s) client-side as they're read from the source    |
 | `--compress`        | Gzip-compress before encrypting; detected and decompressed automatically with `--decrypt` |
 | `--cypher <name>`   | Cipher to use: `aes128`, `aes256` (default), or `chacha20`         |
-| `--encrypt-names`   | With `--encrypt`, store files under random names and embed the original name (encrypted) in the container; restored automatically on `--decrypt` |
+| `--encrypt-names`   | With `--encrypt`, store files under stable password-protected opaque names and embed the original name in the container; restored automatically on `--decrypt` |
 | `--allow-legacy-format` | With `--decrypt`, also read `ERS1` containers written by earlier versions (see *Container format versions*) |
 | `-v`, `--verbose`   | Print each file as it's copied                                     |
 | `-j`, `--threads <n>` | Concurrent file transfers for recursive copies (default: `1`)    |
@@ -76,10 +76,10 @@ ers user@server:/path/to/source/file.txt /path/to/local/destination --decrypt --
 # Recursively download and decrypt a whole directory
 ers -r user@server:/path/to/source/ /path/to/local/destination --decrypt --cypher aes128
 
-# Encrypt and also hide the original file names: each file is stored
-# remotely under a random name, with its real name embedded (encrypted)
-# inside the container. --decrypt automatically restores the original
-# names, no extra flag needed on the way back.
+# Encrypt and also hide the original file names: each file is stored remotely
+# under a deterministic keyed hash of its full relative path, with its real
+# name embedded (encrypted) inside the container. Repeated uploads replace the
+# same opaque files. --decrypt restores the original names automatically.
 ers -r /path/to/source/ user@server:/path/to/destination --encrypt --encrypt-names
 ers -r user@server:/path/to/destination /path/to/restored --decrypt
 ```
@@ -111,13 +111,15 @@ ers -r user@server:/path/to/destination /path/to/restored --decrypt
   binds it to being (or not being) the last chunk, so truncating or
   appending to an encrypted file is always detected on decrypt rather
   than silently producing corrupt output.
-- `--encrypt-names` hides file names, not directory structure: each
-  file's original base name is sealed inside the container with the
-  same AEAD key (under a nonce that can never collide with content
-  chunks) and the file itself is written under a random name; subdirectory
-  names/layout are left as-is. `--decrypt` recovers the embedded name
-  automatically and renames the output, overwriting whatever
-  destination name was used during the copy.
+- `--encrypt-names` hides file names, not directory structure. Each file's
+  original base name is sealed inside the container with the same AEAD key
+  (under a nonce that can never collide with content chunks). Its stored name
+  is a keyed hash of the full archive-relative path, using a separate naming
+  key derived from the password and the archive salt in `.ers-archive`.
+  Repeated uploads therefore replace the same opaque path without revealing
+  the original name. Subdirectory names/layout remain visible. `--decrypt`
+  authenticates and skips `.ers-archive`, recovers each embedded name, and
+  renames the output.
 - SSH host keys are verified against `~/.ssh/known_hosts`. The
   trust-on-first-use prompt appears for exactly one case, a host that is
   not listed at all. A changed key, a key marked `@revoked`, and a
@@ -144,6 +146,29 @@ ers -r user@server:/path/to/destination /path/to/restored --decrypt
   yes` is also respected, skipping the ssh-agent entirely for that
   host. Run with `-v` to print which auth methods and identity files
   are being tried.
+
+### Name-hiding archive metadata
+
+The first `--encrypt-names` write to an empty destination creates a 56-byte
+`.ers-archive` file at its root. It contains the magic `ERSA1`, a random
+16-byte archive salt, the three scrypt parameters, and a 32-byte key
+commitment. No secret key material or plaintext file name is stored there.
+
+The client authenticates this file with the password on every later upload and
+derives a stable naming key:
+
+```
+master     = scrypt(password, archiveSalt, N=32768, r=8, p=1, dkLen=32)
+nameKey    = HKDF-Expand(SHA-256, master, "ers/name-archive/v1 key", 32)
+commitment = HKDF-Expand(SHA-256, master, "ers/name-archive/v1 commit", 32)
+storedName = hex(HMAC-SHA256(nameKey, slash-separated-relative-path))
+```
+
+The full relative path makes equal basenames in different directories map to
+different opaque names. The archive salt makes the same path and password map
+to unrelated names in different archives. `.ers-archive` must be retained:
+if it is missing, ers refuses to add `--encrypt-names` files to a non-empty
+destination rather than creating a second namespace and possible duplicates.
 
 ## Container format
 
@@ -299,8 +324,9 @@ offset  bytes                                             meaning
 0088    0a 5a 51 a7 b1 … 2a                (27 bytes)     "hello world" (11) + tag (16)
 ```
 
-Only the salt and the commitment change between runs; every other field is
-fixed for these options.
+The salt, commitment, encrypted-name bytes, and content ciphertext change
+between runs because the fresh salt produces a fresh per-file key. The
+structural fields and lengths are fixed for these options.
 
 ### Format versions
 
@@ -358,3 +384,54 @@ there is no in-place upgrade.
 - Password-based encryption is only as strong as the password. The current
   scrypt profile uses 32 MiB of memory per derivation; choose a unique,
   high-entropy passphrase, especially for long-lived archives.
+- Source symlinks are not copied or followed. Encountering one, including
+  anywhere in a recursive tree, aborts the transfer rather than skipping it.
+  The local source-side symlink check is also separate from the subsequent
+  open, so a process that can modify the source directory concurrently could
+  replace a checked file with a symlink in between. Do not copy from a source
+  tree writable by a less-trusted local user when other files readable by the
+  ers process are sensitive.
+- Source entries are distinguished only as directories, symlinks, or other
+  files; there is no explicit regular-file check. A FIFO can therefore block
+  waiting for a writer, a device may be read as a byte stream, and a socket
+  normally fails only when ers tries to open it.
+- Filesystem metadata is not preserved. Output files are deliberately set to
+  mode `0600`, and new local directories use mode `0700`; modification times,
+  executable bits, ownership, ACLs, extended attributes, hard-link identity,
+  and sparse-file layout are not reproduced.
+- Recursive transfers are atomic per file, not per tree. On the first error,
+  files already completed remain at the destination and newly created
+  directories are not rolled back. There is no resume facility, so retrying
+  retransfers whole files.
+- Deterministic opaque names let the remote observe that the same file path is
+  being updated across runs, although it cannot recover that path without the
+  password. Name-hiding archives created by older ers versions have no
+  `.ers-archive` namespace and cannot be updated in place: decrypt them and
+  re-upload them to a fresh destination to migrate.
+- Encryption and decryption run one scrypt derivation per active file. The
+  approximately 32 MiB default memory cost (up to the permitted 64 MiB when
+  reading a container) is multiplied by `--threads`, whose value has no upper
+  bound; an excessive setting can exhaust memory. `--encrypt-names` also runs
+  one archive-level derivation before transferring files.
+- Replacing an existing file on a remote destination requires either the
+  OpenSSH `posix-rename` SFTP extension or server-specific replacement
+  behavior. On servers without it, the standard SFTP rename fallback may
+  reject an existing destination.
+- SSH connections and SFTP operations have no application-level timeout,
+  retry, or cancellation policy, so an unresponsive peer can leave a transfer
+  waiting for the operating system or protocol connection to fail.
+- Only a subset of OpenSSH configuration is implemented. In particular,
+  direct dialing means `ProxyJump` and `ProxyCommand` are not supported, and
+  options such as alternate known-hosts files are not honored. An unreadable
+  or malformed `~/.ssh/config` is silently ignored rather than reported.
+- Remote path parsing does not support bracketed IPv6 address literals. A
+  one-character host or SSH-config alias such as `x:/path` is treated as a
+  local Windows drive path on every platform. As with scp, an otherwise local
+  name containing a colon can also be interpreted as a remote specification;
+  prefix it with `./` to disambiguate it.
+- A trailing slash on a recursive source has no semantic effect. Unlike
+  rsync's distinction between `source` and `source/`, ers always merges the
+  source directory's contents directly into the destination path.
+- Password and private-key passphrase prompts require an interactive terminal.
+  The CLI has no password file, environment variable, askpass, or file-
+  descriptor mechanism for unattended operation.

@@ -246,6 +246,29 @@ func TestRunRemoteEncryptNamesUploadDecryptDownload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("walk remote dir: %v", err)
 	}
+	firstNames := encryptedDataPaths(t, remoteDirPath)
+	updated := "updated over sftp\n"
+	if err := os.WriteFile(filepath.Join(srcDir, "a.txt"), []byte(updated), 0o600); err != nil {
+		t.Fatalf("update local source: %v", err)
+	}
+	if err := Run(Endpoint{FS: local, Path: srcDir}, remoteDst, Options{
+		Recursive:    true,
+		Encrypt:      true,
+		EncryptNames: true,
+		Suite:        cipher.AES128GCM,
+		Password:     password,
+	}); err != nil {
+		t.Fatalf("repeated encrypted upload Run: %v", err)
+	}
+	secondNames := encryptedDataPaths(t, remoteDirPath)
+	if len(secondNames) != len(firstNames) {
+		t.Fatalf("repeated upload has %d data files, first had %d", len(secondNames), len(firstNames))
+	}
+	for name := range firstNames {
+		if !secondNames[name] {
+			t.Fatalf("remote opaque name %q changed on repeated upload", name)
+		}
+	}
 
 	remoteSrc, cleanup2 := remoteEndpoint(t, srv, remoteDirPath)
 	defer cleanup2()
@@ -259,7 +282,12 @@ func TestRunRemoteEncryptNamesUploadDecryptDownload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decrypted download Run: %v", err)
 	}
-	requireTreeEqual(t, downloadDir, testTree)
+	want := make(map[string]string, len(testTree))
+	for path, content := range testTree {
+		want[path] = content
+	}
+	want["a.txt"] = updated
+	requireTreeEqual(t, downloadDir, want)
 }
 
 func TestRunRemoteWrongHostKeyRejected(t *testing.T) {

@@ -34,6 +34,10 @@ type FS interface {
 	// CreateTemp creates an exclusive temporary file in dir, creating any
 	// missing parent directories first. It returns the file and its path.
 	CreateTemp(dir string) (io.WriteCloser, string, error)
+	// CreateExclusive creates path only if it does not already exist. It is
+	// used for small archive metadata whose first writer establishes a stable
+	// namespace shared by later transfers.
+	CreateExclusive(path string) (io.WriteCloser, error)
 	// MkdirAll creates path and any missing parents.
 	MkdirAll(path string) error
 	// ReadDir lists the immediate contents of path.

@@ -171,6 +171,20 @@ func (l Local) CreateTemp(dir string) (io.WriteCloser, string, error) {
 	return nil, "", lastErr
 }
 
+func (l Local) CreateExclusive(path string) (io.WriteCloser, error) {
+	if l.root == nil {
+		if err := mkdirAllNoSymlinks(filepath.Dir(path)); err != nil {
+			return nil, err
+		}
+		return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	}
+	rel, err := l.rel(path)
+	if err != nil {
+		return nil, err
+	}
+	return l.root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+}
+
 func (l Local) MkdirAll(path string) error {
 	if l.root == nil {
 		return mkdirAllNoSymlinks(path)
