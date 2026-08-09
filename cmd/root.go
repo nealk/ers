@@ -22,6 +22,7 @@ var (
 	flagDecrypt      bool
 	flagCypher       string
 	flagEncryptNames bool
+	flagThreads      int
 	flagVerbose      bool
 )
 
@@ -51,6 +52,7 @@ Examples:
 	root.Flags().BoolVar(&flagDecrypt, "decrypt", false, "decrypt the file(s) client-side as they're received")
 	root.Flags().StringVar(&flagCypher, "cypher", "aes256", "cipher to use with --encrypt/--decrypt (aes128, aes256, chacha20)")
 	root.Flags().BoolVar(&flagEncryptNames, "encrypt-names", false, "store encrypted files under random names, embedding the original name in the ciphertext (restored automatically on --decrypt)")
+	root.Flags().IntVarP(&flagThreads, "threads", "j", 1, "number of concurrent file transfers for recursive copies")
 	root.Flags().BoolVarP(&flagVerbose, "verbose", "v", false, "print each file as it's copied")
 
 	return root
@@ -67,6 +69,9 @@ func runCopy(c *cobra.Command, args []string) error {
 	}
 	if flagEncryptNames && !flagEncrypt {
 		return fmt.Errorf("--encrypt-names requires --encrypt")
+	}
+	if flagThreads < 1 {
+		return fmt.Errorf("--threads must be at least 1")
 	}
 
 	srcSpec := pathspec.Parse(args[0])
@@ -121,6 +126,7 @@ func runCopy(c *cobra.Command, args []string) error {
 		Suite:        suite,
 		Password:     password,
 		EncryptNames: flagEncryptNames,
+		Threads:      flagThreads,
 		Verbose:      flagVerbose,
 		Out:          os.Stdout,
 	}

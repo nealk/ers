@@ -6,12 +6,14 @@ package transfer
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/nealk/ers/internal/cipher"
 	"github.com/nealk/ers/internal/efs"
@@ -37,6 +39,9 @@ type Options struct {
 	// restores the original name for any file that has one embedded,
 	// regardless of whether this flag is set.
 	EncryptNames bool
+	// Threads is the maximum number of independent files copied at once during
+	// recursive transfers. Values less than one are treated as one.
+	Threads int
 
 	Verbose bool
 	Out     io.Writer
@@ -46,6 +51,10 @@ type Options struct {
 func Run(src, dst Endpoint, opts Options) error {
 	if opts.Out == nil {
 		opts.Out = os.Stdout
+	}
+	opts.Threads = effectiveThreads(opts.Threads)
+	if opts.Threads > 1 {
+		opts.Out = &synchronizedWriter{writer: opts.Out}
 	}
 
 	srcInfo, err := src.FS.Lstat(src.Path)
@@ -79,20 +88,116 @@ func copyDir(src, dst Endpoint, opts Options) error {
 	if err := dst.FS.MkdirAll(dst.Path); err != nil {
 		return fmt.Errorf("create destination directory %q: %w", dst.Path, err)
 	}
-	return walk(src.FS, src.Path, "", func(relPath string, info efs.FileInfo) error {
+	workers := startFileWorkers(opts.Threads, src.FS, dst.FS, opts)
+	walkErr := walk(src.FS, src.Path, "", workers.stop, func(relPath string, info efs.FileInfo) error {
 		dstPath := dst.FS.Join(dst.Path, relPath)
 		if info.IsDir {
 			return dst.FS.MkdirAll(dstPath)
 		}
-		srcPath := src.FS.Join(src.Path, relPath)
-		return copyFile(src.FS, srcPath, dst.FS, dstPath, opts)
+		return workers.submit(fileJob{
+			srcPath: src.FS.Join(src.Path, relPath),
+			dstPath: dstPath,
+		})
 	})
+	if walkErr != nil && !errors.Is(walkErr, errFileWorkStopped) {
+		workers.fail(walkErr)
+	}
+	return workers.wait()
+}
+
+type fileJob struct {
+	srcPath string
+	dstPath string
+}
+
+var errFileWorkStopped = errors.New("file transfer stopped")
+
+type fileWorkers struct {
+	work     chan fileJob
+	stop     chan struct{}
+	workers  sync.WaitGroup
+	firstErr error
+	failOnce sync.Once
+}
+
+func startFileWorkers(threadCount int, srcFS, dstFS efs.FS, opts Options) *fileWorkers {
+	workers := &fileWorkers{
+		work: make(chan fileJob),
+		stop: make(chan struct{}),
+	}
+	for range threadCount {
+		workers.workers.Add(1)
+		go func() {
+			defer workers.workers.Done()
+			for {
+				select {
+				case <-workers.stop:
+					return
+				case job, ok := <-workers.work:
+					if !ok {
+						return
+					}
+					if err := copyFile(srcFS, job.srcPath, dstFS, job.dstPath, opts); err != nil {
+						workers.fail(err)
+						return
+					}
+				}
+			}
+		}()
+	}
+	return workers
+}
+
+func (w *fileWorkers) submit(job fileJob) error {
+	select {
+	case w.work <- job:
+		return nil
+	case <-w.stop:
+		return errFileWorkStopped
+	}
+}
+
+func (w *fileWorkers) fail(err error) {
+	w.failOnce.Do(func() {
+		w.firstErr = err
+		close(w.stop)
+	})
+}
+
+func (w *fileWorkers) wait() error {
+	close(w.work)
+	w.workers.Wait()
+	return w.firstErr
+}
+
+func effectiveThreads(threads int) int {
+	if threads < 1 {
+		return 1
+	}
+	return threads
+}
+
+type synchronizedWriter struct {
+	mu     sync.Mutex
+	writer io.Writer
+}
+
+func (w *synchronizedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.writer.Write(p)
 }
 
 // walk visits every file and directory under root (relative path ""
 // is root itself), calling fn with a path relative to root, using
 // "/"-separated relative paths regardless of the underlying FS.
-func walk(fsys efs.FS, root, rel string, fn func(relPath string, info efs.FileInfo) error) error {
+func walk(fsys efs.FS, root, rel string, stop <-chan struct{}, fn func(relPath string, info efs.FileInfo) error) error {
+	select {
+	case <-stop:
+		return errFileWorkStopped
+	default:
+	}
+
 	full := root
 	if rel != "" {
 		full = fsys.Join(root, rel)
@@ -102,6 +207,11 @@ func walk(fsys efs.FS, root, rel string, fn func(relPath string, info efs.FileIn
 		return fmt.Errorf("read directory %q: %w", full, err)
 	}
 	for _, e := range entries {
+		select {
+		case <-stop:
+			return errFileWorkStopped
+		default:
+		}
 		if !safePathComponent(e.Name) {
 			return fmt.Errorf("unsafe directory entry name %q", e.Name)
 		}
@@ -116,7 +226,7 @@ func walk(fsys efs.FS, root, rel string, fn func(relPath string, info efs.FileIn
 			if err := fn(childRel, e); err != nil {
 				return err
 			}
-			if err := walk(fsys, root, childRel, fn); err != nil {
+			if err := walk(fsys, root, childRel, stop, fn); err != nil {
 				return err
 			}
 			continue
