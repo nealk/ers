@@ -81,7 +81,13 @@ ers -r user@server:/path/to/source/ /path/to/local/destination --decrypt --cyphe
 - SSH authentication tries, in order: ssh-agent (Unix only), private
   keys named in `~/.ssh/config`/default key files (`id_ed25519`,
   `id_ecdsa`, `id_rsa`), then falls back to an interactive
-  password/keyboard-interactive prompt.
+  password/keyboard-interactive prompt. If a host has one or more
+  `IdentityFile` entries configured in `~/.ssh/config`, only those are
+  used (the default key files are not also tried), matching how `ssh`
+  avoids diluting an explicitly configured identity. `IdentitiesOnly
+  yes` is also respected, skipping the ssh-agent entirely for that
+  host. Run with `-v` to print which auth methods and identity files
+  are being tried.
 
 ## Known limitations
 

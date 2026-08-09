@@ -2,10 +2,12 @@ package sshclient
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/kevinburke/ssh_config"
 	"golang.org/x/crypto/ssh"
@@ -17,14 +19,44 @@ import (
 func buildAuthMethods(cfg *ssh_config.Config, host, user string, opts Options) []ssh.AuthMethod {
 	var methods []ssh.AuthMethod
 
-	if signers := agentSigners(); len(signers) > 0 {
-		methods = append(methods, ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
-			return signers, nil
-		}))
+	// Respect "IdentitiesOnly yes": skip the agent so a key it happens
+	// to hold for some other host can't shadow or exhaust auth
+	// attempts before the host's configured key is ever tried.
+	identitiesOnly := strings.EqualFold(configGet(cfg, host, "IdentitiesOnly"), "yes")
+	if opts.Verbose && identitiesOnly {
+		fmt.Fprintf(opts.Out, "debug: IdentitiesOnly=yes for %s, skipping ssh-agent\n", host)
+	}
+
+	if !identitiesOnly {
+		if signers := agentSigners(); len(signers) > 0 {
+			if opts.Verbose {
+				fmt.Fprintf(opts.Out, "debug: offering %d key(s) from ssh-agent\n", len(signers))
+				for i, s := range signers {
+					signers[i] = &loggingSigner{Signer: s, out: opts.Out}
+				}
+			}
+			methods = append(methods, ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+				return signers, nil
+			}))
+		} else if opts.Verbose {
+			fmt.Fprintln(opts.Out, "debug: no usable ssh-agent identities found")
+		}
 	}
 
 	if signers := identityFileSigners(cfg, host, opts); len(signers) > 0 {
+		if opts.Verbose {
+			for i, s := range signers {
+				signers[i] = &loggingSigner{Signer: s, out: opts.Out}
+			}
+		}
 		methods = append(methods, ssh.PublicKeys(signers...))
+	}
+
+	if opts.Password != "" {
+		// Non-interactive password, provided programmatically (tests /
+		// library callers only; the CLI never sets this).
+		methods = append(methods, ssh.Password(opts.Password))
+		return methods
 	}
 
 	methods = append(methods,
@@ -72,7 +104,11 @@ func agentSigners() []ssh.Signer {
 }
 
 // identityFileSigners loads private keys named in ~/.ssh/config for
-// host, falling back to the conventional default key filenames.
+// host. If the config specifies one or more IdentityFile entries for
+// this host, only those are used (matching ssh's behavior of not
+// diluting an explicitly configured identity with unrelated default
+// keys); otherwise it falls back to the conventional default key
+// filenames.
 func identityFileSigners(cfg *ssh_config.Config, host string, opts Options) []ssh.Signer {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -82,17 +118,25 @@ func identityFileSigners(cfg *ssh_config.Config, host string, opts Options) []ss
 
 	var paths []string
 	if cfg != nil {
-		if all, err := cfg.GetAll(host, "IdentityFile"); err == nil {
+		if all, err := cfg.GetAll(host, "IdentityFile"); err == nil && len(all) > 0 {
+			if opts.Verbose {
+				fmt.Fprintf(opts.Out, "debug: %d IdentityFile entr(ies) configured for %s in ~/.ssh/config: %v\n", len(all), host, all)
+			}
 			for _, p := range all {
 				paths = append(paths, expandHome(p, home))
 			}
 		}
 	}
-	paths = append(paths,
-		filepath.Join(sshDir, "id_ed25519"),
-		filepath.Join(sshDir, "id_ecdsa"),
-		filepath.Join(sshDir, "id_rsa"),
-	)
+	if len(paths) == 0 {
+		if opts.Verbose {
+			fmt.Fprintf(opts.Out, "debug: no IdentityFile configured for %s, trying default key files\n", host)
+		}
+		paths = append(paths,
+			filepath.Join(sshDir, "id_ed25519"),
+			filepath.Join(sshDir, "id_ecdsa"),
+			filepath.Join(sshDir, "id_rsa"),
+		)
+	}
 
 	seen := map[string]bool{}
 	var signers []ssh.Signer
@@ -104,11 +148,17 @@ func identityFileSigners(cfg *ssh_config.Config, host string, opts Options) []ss
 
 		data, err := os.ReadFile(p)
 		if err != nil {
+			if opts.Verbose {
+				fmt.Fprintf(opts.Out, "debug: skipping identity file %s: %v\n", p, err)
+			}
 			continue
 		}
 
 		signer, err := ssh.ParsePrivateKey(data)
 		if err == nil {
+			if opts.Verbose {
+				fmt.Fprintf(opts.Out, "debug: loaded identity file %s (%s)\n", p, signer.PublicKey().Type())
+			}
 			signers = append(signers, signer)
 			continue
 		}
@@ -120,11 +170,42 @@ func identityFileSigners(cfg *ssh_config.Config, host string, opts Options) []ss
 			}
 			signer, err = ssh.ParsePrivateKeyWithPassphrase(data, []byte(passphrase))
 			if err == nil {
+				if opts.Verbose {
+					fmt.Fprintf(opts.Out, "debug: loaded identity file %s (%s)\n", p, signer.PublicKey().Type())
+				}
 				signers = append(signers, signer)
+			} else if opts.Verbose {
+				fmt.Fprintf(opts.Out, "debug: could not decrypt %s: %v\n", p, err)
 			}
+		} else if opts.Verbose {
+			fmt.Fprintf(opts.Out, "debug: could not parse %s: %v\n", p, err)
 		}
 	}
 	return signers
+}
+
+// loggingSigner wraps an ssh.Signer to print a debug line whenever the
+// server actually asks it to produce a signature. The ssh package only
+// invokes Sign for a key after the server has responded that it would
+// accept that key (SSH_MSG_USERAUTH_PK_OK) for the offered algorithm,
+// so seeing this message confirms the server accepted the key/algorithm
+// but does not by itself guarantee final authentication success (the
+// server still checks the signature and whether the key is authorized).
+// If this message never appears despite a key loading successfully, the
+// server rejected the key/algorithm outright without asking for proof.
+type loggingSigner struct {
+	ssh.Signer
+	out io.Writer
+}
+
+func (s *loggingSigner) Sign(rand io.Reader, data []byte) (*ssh.Signature, error) {
+	fmt.Fprintf(s.out, "debug: server requested a signature from key %s (%s) - server accepted the offered public key\n",
+		ssh.FingerprintSHA256(s.PublicKey()), s.PublicKey().Type())
+	sig, err := s.Signer.Sign(rand, data)
+	if err != nil {
+		fmt.Fprintf(s.out, "debug: signing with %s failed: %v\n", ssh.FingerprintSHA256(s.PublicKey()), err)
+	}
+	return sig, err
 }
 
 func expandHome(p, home string) string {

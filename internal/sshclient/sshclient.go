@@ -32,6 +32,22 @@ type Options struct {
 	// host key trust confirmation). Defaults to os.Stdout/stdin/fd 0.
 	Out io.Writer
 	In  *os.File
+
+	// Password, if non-empty, is used directly for password
+	// authentication instead of interactively prompting. This is
+	// intended for programmatic callers and automated tests; the CLI
+	// never sets it (so real usage always prompts interactively).
+	Password string
+
+	// HostKeyCallback, if set, overrides the default known_hosts-based
+	// verification (with TOFU prompting). Intended for automated
+	// tests that pin a known ephemeral test-server key.
+	HostKeyCallback ssh.HostKeyCallback
+
+	// Verbose, if true, prints diagnostic messages about which
+	// authentication methods and identity files are tried (similar to
+	// `ssh -v`), which is useful for debugging ~/.ssh/config issues.
+	Verbose bool
 }
 
 // Connect dials host:port over SSH and returns an authenticated client.
@@ -73,17 +89,25 @@ func Connect(opts Options) (*ssh.Client, error) {
 		port = 22
 	}
 
+	if opts.Verbose {
+		fmt.Fprintf(opts.Out, "debug: connecting to %s:%d as user %q (resolved from %s in ~/.ssh/config)\n", hostName, port, user, host)
+	}
+
 	authMethods := buildAuthMethods(cfg, host, user, opts)
 
-	hostKeyCallback, err := hostKeyCallback(opts.Out, opts.In)
-	if err != nil {
-		return nil, fmt.Errorf("set up host key verification: %w", err)
+	hkCallback := opts.HostKeyCallback
+	if hkCallback == nil {
+		var err error
+		hkCallback, err = hostKeyCallback(opts.Out, opts.In)
+		if err != nil {
+			return nil, fmt.Errorf("set up host key verification: %w", err)
+		}
 	}
 
 	clientCfg := &ssh.ClientConfig{
 		User:            user,
 		Auth:            authMethods,
-		HostKeyCallback: hostKeyCallback,
+		HostKeyCallback: hkCallback,
 	}
 
 	addr := net.JoinHostPort(hostName, strconv.Itoa(port))
