@@ -153,6 +153,10 @@ func currentUsername() (string, error) {
 	return "", errors.New("could not determine current user")
 }
 
+// hostKeyCallback returns known_hosts verification with trust-on-first-use
+// prompting. A known host whose key changes is rejected without prompting,
+// while a previously unseen key is persisted only after the user confirms its
+// displayed fingerprint.
 func hostKeyCallback(out io.Writer, in *os.File) (ssh.HostKeyCallback, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {

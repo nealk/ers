@@ -365,6 +365,39 @@ func TestRunEncryptDecryptRecursiveRoundTrip(t *testing.T) {
 	requireTreeEqual(t, decDir, testTree)
 }
 
+func TestRunEncryptCompressDecryptRecursiveRoundTrip(t *testing.T) {
+	root := t.TempDir()
+	srcDir := filepath.Join(root, "src")
+	buildTree(t, srcDir)
+	encDir := filepath.Join(root, "enc")
+	decDir := filepath.Join(root, "dec")
+
+	local := efs.NewLocal()
+	password := []byte("compressed test password")
+	if err := Run(Endpoint{FS: local, Path: srcDir}, Endpoint{FS: local, Path: encDir}, Options{
+		Recursive: true,
+		Encrypt:   true,
+		Compress:  true,
+		Suite:     cipher.AES256GCM,
+		Password:  password,
+	}); err != nil {
+		t.Fatalf("encrypt and compress Run: %v", err)
+	}
+
+	if err := Run(Endpoint{FS: local, Path: encDir}, Endpoint{FS: local, Path: decDir}, Options{
+		Recursive: true,
+		Decrypt:   true,
+		// Compression is determined from the encrypted header, not this
+		// option. Set it to prove decryption safely ignores it.
+		Compress: true,
+		Password: password,
+	}); err != nil {
+		t.Fatalf("decrypt Run: %v", err)
+	}
+
+	requireTreeEqual(t, decDir, testTree)
+}
+
 func TestRunEncryptNamesObfuscatesAndRestoresFileNames(t *testing.T) {
 	root := t.TempDir()
 	srcDir := filepath.Join(root, "src")
@@ -475,7 +508,7 @@ func TestRunDecryptFailurePreservesExistingDestination(t *testing.T) {
 	dstPath := filepath.Join(root, "destination.txt")
 
 	var encrypted bytes.Buffer
-	if err := cipher.Encrypt(&encrypted, bytes.NewReader([]byte("secret payload")), cipher.AES256GCM, []byte("pw"), ""); err != nil {
+	if err := cipher.Encrypt(&encrypted, bytes.NewReader([]byte("secret payload")), cipher.AES256GCM, []byte("pw"), "", false); err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
 	tampered := encrypted.Bytes()
@@ -512,7 +545,7 @@ func TestRunRejectsUnsafeEmbeddedName(t *testing.T) {
 	escapedPath := filepath.Join(root, "outside.txt")
 
 	var encrypted bytes.Buffer
-	if err := cipher.Encrypt(&encrypted, bytes.NewReader([]byte("secret payload")), cipher.AES256GCM, []byte("pw"), "../outside.txt"); err != nil {
+	if err := cipher.Encrypt(&encrypted, bytes.NewReader([]byte("secret payload")), cipher.AES256GCM, []byte("pw"), "../outside.txt", false); err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
 	if err := os.WriteFile(srcPath, encrypted.Bytes(), 0o600); err != nil {

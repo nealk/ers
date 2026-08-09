@@ -39,6 +39,7 @@ Flags:
 | `-r`, `--recursive` | Copy directories recursively                                       |
 | `--encrypt`         | Encrypt the file(s) client-side before writing to the destination  |
 | `--decrypt`         | Decrypt the file(s) client-side as they're read from the source    |
+| `--compress`        | Gzip-compress before encrypting; detected and decompressed automatically with `--decrypt` |
 | `--cypher <name>`   | Cipher to use: `aes128`, `aes256` (default), or `chacha20`         |
 | `--encrypt-names`   | With `--encrypt`, store files under random names and embed the original name (encrypted) in the container; restored automatically on `--decrypt` |
 | `-v`, `--verbose`   | Print each file as it's copied                                     |
@@ -57,6 +58,10 @@ ers /path/to/source/file.txt user@server:/path/to/destination
 # Encrypt client-side before uploading (prompts for and confirms a
 # password; the server only ever sees ciphertext)
 ers /path/to/source/file.txt user@server:/path/to/destination --encrypt --cypher aes128
+
+# Compress then encrypt before uploading. The container header records
+# compression, so --decrypt decompresses automatically.
+ers /path/to/source/file.txt user@server:/path/to/destination --encrypt --compress
 
 # Decrypt client-side while downloading (prompts for the password)
 ers user@server:/path/to/source/file.txt /path/to/local/destination --decrypt --cypher aes128
@@ -80,6 +85,9 @@ ers -r user@server:/path/to/destination /path/to/restored --decrypt
   self-contained container (magic header + salt + KDF params +
   authenticated chunks), so a password is all that's needed to decrypt
   it elsewhere.
+- `--compress` uses gzip before encryption. Compression is recorded in the
+  container header and is automatically reversed by `--decrypt`;
+  `--compress` is otherwise rejected unless encryption is requested.
 - Encrypted files are chunked, and each chunk's authentication also
   binds it to being (or not being) the last chunk, so truncating or
   appending to an encrypted file is always detected on decrypt rather

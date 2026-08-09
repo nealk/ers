@@ -30,8 +30,12 @@ type Options struct {
 	Recursive bool
 	Encrypt   bool
 	Decrypt   bool
-	Suite     cipher.Suite
-	Password  []byte
+	// Compress gzip-compresses plaintext before encryption. It is ignored
+	// during decryption because the encrypted container records whether
+	// decompression is needed.
+	Compress bool
+	Suite    cipher.Suite
+	Password []byte
 
 	// EncryptNames, when used with Encrypt, stores each file under a
 	// random name at the destination and embeds the original base
@@ -81,6 +85,10 @@ func Run(src, dst Endpoint, opts Options) error {
 	return copyFile(src.FS, src.Path, dst.FS, dstPath, opts)
 }
 
+// copyDir recreates the source directory tree at dst and copies its files
+// through a bounded worker pool. Directory creation stays in the walker's
+// goroutine, while independent file copies may run concurrently. A walk or
+// worker error stops new work and is returned after every worker exits.
 func copyDir(src, dst Endpoint, opts Options) error {
 	if dstInfo, err := dst.FS.Lstat(dst.Path); err == nil && dstInfo.IsSymlink {
 		return fmt.Errorf("destination %q is a symlink; refusing to follow symlinks", dst.Path)
@@ -112,6 +120,9 @@ type fileJob struct {
 
 var errFileWorkStopped = errors.New("file transfer stopped")
 
+// fileWorkers coordinates concurrent file copies. submit blocks until a job
+// is accepted or stop is closed; fail records only the first error and closes
+// stop, causing both workers and the directory walk to stop promptly.
 type fileWorkers struct {
 	work     chan fileJob
 	stop     chan struct{}
@@ -120,6 +131,9 @@ type fileWorkers struct {
 	failOnce sync.Once
 }
 
+// startFileWorkers starts threadCount workers that copy submitted jobs. The
+// returned pool must be finalized with wait, which closes its work queue and
+// waits for all workers before returning the first transfer error.
 func startFileWorkers(threadCount int, srcFS, dstFS efs.FS, opts Options) *fileWorkers {
 	workers := &fileWorkers{
 		work: make(chan fileJob),
@@ -238,6 +252,11 @@ func walk(fsys efs.FS, root, rel string, stop <-chan struct{}, fn func(relPath s
 	return nil
 }
 
+// copyFile atomically copies one regular file, optionally transforming its
+// contents. Output is written to a restricted temporary file and renamed only
+// after the transform succeeds. EncryptNames replaces the destination base
+// name with a random name and embeds the original name in the ciphertext;
+// decryption restores a validated embedded name before the final rename.
 func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath string, opts Options) error {
 	if srcInfo, err := srcFS.Lstat(srcPath); err != nil {
 		return fmt.Errorf("stat source %q: %w", srcPath, err)
@@ -304,6 +323,9 @@ func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath string, opts O
 	return nil
 }
 
+// safePathComponent reports whether name is safe to use as one output path
+// component. It rejects empty, traversal, absolute, separator-containing, and
+// platform-volume names recovered from untrusted encrypted metadata.
 func safePathComponent(name string) bool {
 	return name != "" && name != "." && name != ".." &&
 		!strings.ContainsAny(name, "/\\\x00") &&
@@ -317,7 +339,7 @@ func safePathComponent(name string) bool {
 func transferContents(dst io.Writer, src io.Reader, opts Options, embedName string) (string, error) {
 	switch {
 	case opts.Encrypt:
-		return "", cipher.Encrypt(dst, src, opts.Suite, opts.Password, embedName)
+		return "", cipher.Encrypt(dst, src, opts.Suite, opts.Password, embedName, opts.Compress)
 	case opts.Decrypt:
 		return cipher.Decrypt(dst, src, opts.Password)
 	default:

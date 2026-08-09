@@ -20,7 +20,7 @@ func TestEncryptDecryptRoundTrip(t *testing.T) {
 			}
 
 			var encrypted bytes.Buffer
-			if err := Encrypt(&encrypted, bytes.NewReader(plaintext), suite, []byte("correct horse battery staple"), ""); err != nil {
+			if err := Encrypt(&encrypted, bytes.NewReader(plaintext), suite, []byte("correct horse battery staple"), "", false); err != nil {
 				t.Fatalf("suite=%v size=%d: Encrypt: %v", suite, size, err)
 			}
 
@@ -36,9 +36,49 @@ func TestEncryptDecryptRoundTrip(t *testing.T) {
 	}
 }
 
+func TestEncryptDecryptCompressedRoundTrip(t *testing.T) {
+	plaintext := bytes.Repeat([]byte("compressible content\n"), 10000)
+	suites := []Suite{AES128GCM, AES256GCM, ChaCha20Poly1305}
+
+	for _, suite := range suites {
+		var encrypted bytes.Buffer
+		if err := Encrypt(&encrypted, bytes.NewReader(plaintext), suite, []byte("correct horse battery staple"), "secret.txt", true); err != nil {
+			t.Fatalf("suite=%v: Encrypt: %v", suite, err)
+		}
+		if got := encrypted.Bytes()[len(Magic)]; got != VersionNamed|versionCompressed {
+			t.Fatalf("suite=%v: header version = %d, want %d", suite, got, VersionNamed|versionCompressed)
+		}
+
+		var decrypted bytes.Buffer
+		name, err := Decrypt(&decrypted, bytes.NewReader(encrypted.Bytes()), []byte("correct horse battery staple"))
+		if err != nil {
+			t.Fatalf("suite=%v: Decrypt: %v", suite, err)
+		}
+		if name != "secret.txt" {
+			t.Fatalf("suite=%v: recovered name = %q, want secret.txt", suite, name)
+		}
+		if !bytes.Equal(decrypted.Bytes(), plaintext) {
+			t.Fatalf("suite=%v: compressed roundtrip mismatch", suite)
+		}
+	}
+}
+
+func TestDecryptRejectsTamperedCompressionFlag(t *testing.T) {
+	var encrypted bytes.Buffer
+	if err := Encrypt(&encrypted, bytes.NewReader([]byte("compressible content")), AES256GCM, []byte("pw"), "", true); err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	tampered := append([]byte(nil), encrypted.Bytes()...)
+	tampered[len(Magic)] &^= versionCompressed
+
+	if _, err := Decrypt(io.Discard, bytes.NewReader(tampered), []byte("pw")); err == nil {
+		t.Fatal("expected tampered compression flag to be rejected")
+	}
+}
+
 func TestDecryptWrongPassword(t *testing.T) {
 	var encrypted bytes.Buffer
-	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("right"), ""); err != nil {
+	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("right"), "", false); err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
 
@@ -52,7 +92,7 @@ func TestDecryptWrongPassword(t *testing.T) {
 func TestDecryptTruncationDetected(t *testing.T) {
 	plaintext := make([]byte, ChunkSize+1000) // forces 2 chunks
 	var encrypted bytes.Buffer
-	if err := Encrypt(&encrypted, bytes.NewReader(plaintext), AES256GCM, []byte("pw"), ""); err != nil {
+	if err := Encrypt(&encrypted, bytes.NewReader(plaintext), AES256GCM, []byte("pw"), "", false); err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
 
@@ -68,7 +108,7 @@ func TestDecryptTruncationDetected(t *testing.T) {
 
 func TestDecryptAppendedGarbageDetected(t *testing.T) {
 	var encrypted bytes.Buffer
-	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("pw"), ""); err != nil {
+	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("pw"), "", false); err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
 	tampered := append(encrypted.Bytes(), 0, 0, 0, 4, 1, 2, 3, 4)
@@ -82,7 +122,7 @@ func TestDecryptAppendedGarbageDetected(t *testing.T) {
 
 func TestEncryptDecryptEmbeddedName(t *testing.T) {
 	var encrypted bytes.Buffer
-	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("pw"), "secret-plans.pdf"); err != nil {
+	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("pw"), "secret-plans.pdf", false); err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
 
@@ -101,7 +141,7 @@ func TestEncryptDecryptEmbeddedName(t *testing.T) {
 
 func TestDecryptNoEmbeddedNameReturnsEmpty(t *testing.T) {
 	var encrypted bytes.Buffer
-	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("pw"), ""); err != nil {
+	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("pw"), "", false); err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
 
@@ -117,7 +157,7 @@ func TestDecryptNoEmbeddedNameReturnsEmpty(t *testing.T) {
 
 func TestDecryptEmbeddedNameWrongPasswordFails(t *testing.T) {
 	var encrypted bytes.Buffer
-	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("right"), "secret.txt"); err != nil {
+	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("right"), "secret.txt", false); err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
 
@@ -129,7 +169,7 @@ func TestDecryptEmbeddedNameWrongPasswordFails(t *testing.T) {
 
 func TestDecryptRejectsExcessiveScryptCostBeforeKDF(t *testing.T) {
 	var encrypted bytes.Buffer
-	if err := Encrypt(&encrypted, bytes.NewReader([]byte("payload")), AES256GCM, []byte("pw"), ""); err != nil {
+	if err := Encrypt(&encrypted, bytes.NewReader([]byte("payload")), AES256GCM, []byte("pw"), "", false); err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
 
@@ -146,7 +186,7 @@ func TestDecryptRejectsExcessiveScryptCostBeforeKDF(t *testing.T) {
 
 func TestDecryptRejectsOversizedChunkBeforeAllocation(t *testing.T) {
 	var encrypted bytes.Buffer
-	if err := Encrypt(&encrypted, bytes.NewReader([]byte("payload")), AES256GCM, []byte("pw"), ""); err != nil {
+	if err := Encrypt(&encrypted, bytes.NewReader([]byte("payload")), AES256GCM, []byte("pw"), "", false); err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
 

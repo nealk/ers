@@ -54,6 +54,9 @@ func (s SFTP) Open(p string) (io.ReadCloser, error) {
 	return s.client.Open(p)
 }
 
+// CreateTemp creates a cryptographically random, exclusive temporary file in
+// dir. It checks dir before and after creation, rejecting it if the final
+// directory path is a symlink when preparing transfer output.
 func (s SFTP) CreateTemp(dir string) (io.WriteCloser, string, error) {
 	if dir != "." && dir != "/" {
 		if info, err := s.Lstat(dir); err == nil && info.IsSymlink {
@@ -129,7 +132,14 @@ func (s SFTP) Remove(p string) error {
 	return s.client.Remove(p)
 }
 
+// Rename atomically replaces newPath when the server supports OpenSSH's
+// posix-rename extension. Standard SFTP rename is retained as a fallback for
+// servers without that extension, but some servers reject it when newPath
+// already exists.
 func (s SFTP) Rename(oldPath, newPath string) error {
+	if err := s.client.PosixRename(oldPath, newPath); err == nil {
+		return nil
+	}
 	return s.client.Rename(oldPath, newPath)
 }
 

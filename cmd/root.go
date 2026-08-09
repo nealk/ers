@@ -20,6 +20,7 @@ var (
 	flagRecursive    bool
 	flagEncrypt      bool
 	flagDecrypt      bool
+	flagCompress     bool
 	flagCypher       string
 	flagEncryptNames bool
 	flagThreads      int
@@ -50,6 +51,7 @@ Examples:
 	root.Flags().BoolVarP(&flagRecursive, "recursive", "r", false, "recursively copy directories")
 	root.Flags().BoolVar(&flagEncrypt, "encrypt", false, "encrypt the file(s) client-side before sending")
 	root.Flags().BoolVar(&flagDecrypt, "decrypt", false, "decrypt the file(s) client-side as they're received")
+	root.Flags().BoolVar(&flagCompress, "compress", false, "gzip-compress files before encrypting (ignored with --decrypt)")
 	root.Flags().StringVar(&flagCypher, "cypher", "aes256", "cipher to use with --encrypt/--decrypt (aes128, aes256, chacha20)")
 	root.Flags().BoolVar(&flagEncryptNames, "encrypt-names", false, "store encrypted files under random names, embedding the original name in the ciphertext (restored automatically on --decrypt)")
 	root.Flags().IntVarP(&flagThreads, "threads", "j", 1, "number of concurrent file transfers for recursive copies")
@@ -63,12 +65,19 @@ func Execute() error {
 	return newRootCmd().Execute()
 }
 
+// runCopy validates CLI options, resolves source and destination endpoints,
+// collects any required encryption password, and delegates the copy to the
+// transfer package. It owns the endpoint lifetimes so SSH/SFTP connections
+// remain open for the entire transfer and are closed on every return path.
 func runCopy(c *cobra.Command, args []string) error {
 	if flagEncrypt && flagDecrypt {
 		return fmt.Errorf("--encrypt and --decrypt cannot be used together")
 	}
 	if flagEncryptNames && !flagEncrypt {
 		return fmt.Errorf("--encrypt-names requires --encrypt")
+	}
+	if flagCompress && !flagEncrypt && !flagDecrypt {
+		return fmt.Errorf("--compress requires --encrypt")
 	}
 	if flagThreads < 1 {
 		return fmt.Errorf("--threads must be at least 1")
@@ -123,6 +132,7 @@ func runCopy(c *cobra.Command, args []string) error {
 		Recursive:    flagRecursive,
 		Encrypt:      flagEncrypt,
 		Decrypt:      flagDecrypt,
+		Compress:     flagCompress,
 		Suite:        suite,
 		Password:     password,
 		EncryptNames: flagEncryptNames,

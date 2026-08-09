@@ -89,6 +89,31 @@ func TestRunRemoteUploadAndDownload(t *testing.T) {
 	requireFileContent(t, downloadPath, "hello over real ssh/sftp\n")
 }
 
+func TestRunRemoteUploadReplacesExistingFile(t *testing.T) {
+	srv, err := testsshd.Start("testuser", "testpass")
+	if err != nil {
+		t.Fatalf("start test sshd: %v", err)
+	}
+	defer srv.Close()
+
+	local := efs.NewLocal()
+	localRoot := t.TempDir()
+	srcPath := filepath.Join(localRoot, "file.txt")
+	writeFile(t, srcPath, "replacement content\n")
+
+	remoteRoot := t.TempDir()
+	remotePath := filepath.Join(remoteRoot, "file.txt")
+	writeFile(t, remotePath, "stale content\n")
+
+	remoteDst, cleanup := remoteEndpoint(t, srv, remotePath)
+	defer cleanup()
+
+	if err := Run(Endpoint{FS: local, Path: srcPath}, remoteDst, Options{}); err != nil {
+		t.Fatalf("replace remote file: %v", err)
+	}
+	requireFileContent(t, remotePath, "replacement content\n")
+}
+
 func TestRunRemoteRecursiveUploadAndDownload(t *testing.T) {
 	srv, err := testsshd.Start("testuser", "testpass")
 	if err != nil {
