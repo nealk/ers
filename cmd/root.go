@@ -54,7 +54,7 @@ Examples:
 	root.Flags().BoolVar(&flagDecrypt, "decrypt", false, "decrypt the file(s) client-side as they're received")
 	root.Flags().BoolVar(&flagCompress, "compress", false, "gzip-compress files before encrypting (ignored with --decrypt)")
 	root.Flags().StringVar(&flagCypher, "cypher", "aes256", "cipher to use with --encrypt/--decrypt (aes128, aes256, chacha20)")
-	root.Flags().BoolVar(&flagEncryptNames, "encrypt-names", false, "store encrypted files under random names, embedding the original name in the ciphertext (restored automatically on --decrypt)")
+	root.Flags().BoolVar(&flagEncryptNames, "encrypt-names", false, "store encrypted files under stable password-protected opaque names (restored automatically on --decrypt)")
 	root.Flags().BoolVar(&flagAllowLegacy, "allow-legacy-format", false, "permit decrypting older ERS1 containers, which predate key commitment")
 	root.Flags().IntVarP(&flagThreads, "threads", "j", 1, "number of concurrent file transfers for recursive copies")
 	root.Flags().BoolVarP(&flagVerbose, "verbose", "v", false, "print each file as it's copied")

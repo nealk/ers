@@ -104,6 +104,19 @@ func (s SFTP) CreateTemp(dir string) (io.WriteCloser, string, error) {
 	return nil, "", lastErr
 }
 
+func (s SFTP) CreateExclusive(p string) (io.WriteCloser, error) {
+	f, err := s.client.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.client.Chmod(p, 0o600); err != nil {
+		_ = f.Close()
+		_ = s.client.Remove(p)
+		return nil, fmt.Errorf("restrict permissions on %q: %w", p, err)
+	}
+	return f, nil
+}
+
 func (s SFTP) MkdirAll(p string) error {
 	if info, err := s.Lstat(p); err == nil && info.IsSymlink {
 		return os.ErrPermission

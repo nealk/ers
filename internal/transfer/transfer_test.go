@@ -443,6 +443,16 @@ func TestRunEncryptNamesObfuscatesAndRestoresFileNames(t *testing.T) {
 			gotDirs[rel] = true
 			return nil
 		}
+		if rel == nameArchiveMetadataFile {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			if !bytes.HasPrefix(data, []byte(cipher.NameArchiveMagic)) {
+				t.Fatalf("name archive metadata has invalid magic")
+			}
+			return nil
+		}
 		fileCount++
 		if origNames[info.Name()] {
 			t.Fatalf("destination file %s still uses an original base name; names were not obfuscated", rel)
@@ -472,6 +482,154 @@ func TestRunEncryptNamesObfuscatesAndRestoresFileNames(t *testing.T) {
 
 	// Original names and directory structure must be fully restored.
 	requireTreeEqual(t, decDir, testTree)
+}
+
+func TestRunEncryptNamesReusesStableNamesOnRepeatUpload(t *testing.T) {
+	root := t.TempDir()
+	srcDir := filepath.Join(root, "src")
+	buildTree(t, srcDir)
+	encDir := filepath.Join(root, "enc")
+	decDir := filepath.Join(root, "dec")
+	password := []byte("stable archive password")
+	local := efs.NewLocal()
+	opts := Options{
+		Recursive:    true,
+		Encrypt:      true,
+		EncryptNames: true,
+		Suite:        cipher.AES256GCM,
+		Password:     password,
+		Threads:      4,
+	}
+
+	if err := Run(Endpoint{FS: local, Path: srcDir}, Endpoint{FS: local, Path: encDir}, opts); err != nil {
+		t.Fatalf("first encrypt Run: %v", err)
+	}
+	firstNames := encryptedDataPaths(t, encDir)
+
+	updated := "updated content\n"
+	if err := os.WriteFile(filepath.Join(srcDir, "a.txt"), []byte(updated), 0o600); err != nil {
+		t.Fatalf("update source: %v", err)
+	}
+	if err := Run(Endpoint{FS: local, Path: srcDir}, Endpoint{FS: local, Path: encDir}, opts); err != nil {
+		t.Fatalf("second encrypt Run: %v", err)
+	}
+	secondNames := encryptedDataPaths(t, encDir)
+	if len(secondNames) != len(firstNames) {
+		t.Fatalf("second upload has %d data files, first had %d", len(secondNames), len(firstNames))
+	}
+	for name := range firstNames {
+		if !secondNames[name] {
+			t.Fatalf("stable encrypted name %q was replaced by a different name", name)
+		}
+	}
+
+	if err := Run(Endpoint{FS: local, Path: encDir}, Endpoint{FS: local, Path: decDir}, Options{
+		Recursive: true,
+		Decrypt:   true,
+		Password:  password,
+		Threads:   4,
+	}); err != nil {
+		t.Fatalf("decrypt Run: %v", err)
+	}
+	want := make(map[string]string, len(testTree))
+	for path, content := range testTree {
+		want[path] = content
+	}
+	want["a.txt"] = updated
+	requireTreeEqual(t, decDir, want)
+}
+
+func TestRunEncryptNamesUsesFullRelativePath(t *testing.T) {
+	root := t.TempDir()
+	srcDir := filepath.Join(root, "src")
+	for _, rel := range []string{"left/same.txt", "right/same.txt"} {
+		full := filepath.Join(srcDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(full, []byte(rel), 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	encDir := filepath.Join(root, "enc")
+	if err := Run(Endpoint{FS: efs.NewLocal(), Path: srcDir}, Endpoint{FS: efs.NewLocal(), Path: encDir}, Options{
+		Recursive:    true,
+		Encrypt:      true,
+		EncryptNames: true,
+		Suite:        cipher.AES256GCM,
+		Password:     []byte("full path password"),
+	}); err != nil {
+		t.Fatalf("encrypt Run: %v", err)
+	}
+	left := onlyDataFileName(t, filepath.Join(encDir, "left"))
+	right := onlyDataFileName(t, filepath.Join(encDir, "right"))
+	if left == right {
+		t.Fatalf("equal basenames in different paths mapped to the same opaque name %q", left)
+	}
+}
+
+func TestRunEncryptNamesRefusesNonEmptyUnmarkedDestination(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "source.txt")
+	if err := os.WriteFile(src, []byte("new"), 0o600); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	dst := filepath.Join(root, "destination")
+	if err := os.Mkdir(dst, 0o700); err != nil {
+		t.Fatalf("mkdir destination: %v", err)
+	}
+	legacy := filepath.Join(dst, "0123456789abcdef0123456789abcdef")
+	if err := os.WriteFile(legacy, []byte("old container"), 0o600); err != nil {
+		t.Fatalf("write legacy placeholder: %v", err)
+	}
+
+	err := Run(Endpoint{FS: efs.NewLocal(), Path: src}, Endpoint{FS: efs.NewLocal(), Path: dst}, Options{
+		Encrypt:      true,
+		EncryptNames: true,
+		Suite:        cipher.AES256GCM,
+		Password:     []byte("password"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "non-empty unmarked destination") {
+		t.Fatalf("Run error = %v, want safe legacy-destination refusal", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, nameArchiveMetadataFile)); !os.IsNotExist(err) {
+		t.Fatalf("refused destination unexpectedly gained metadata: %v", err)
+	}
+}
+
+func encryptedDataPaths(t *testing.T, root string) map[string]bool {
+	t.Helper()
+	paths := map[string]bool{}
+	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() || path == filepath.Join(root, nameArchiveMetadataFile) {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		paths[filepath.ToSlash(rel)] = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk encrypted archive: %v", err)
+	}
+	return paths
+}
+
+func onlyDataFileName(t *testing.T, dir string) string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read directory: %v", err)
+	}
+	if len(entries) != 1 || entries[0].IsDir() {
+		t.Fatalf("directory %s entries = %v, want one file", dir, entries)
+	}
+	return entries[0].Name()
 }
 
 func TestRunDecryptWrongPasswordFails(t *testing.T) {

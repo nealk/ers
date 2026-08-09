@@ -4,8 +4,7 @@
 package transfer
 
 import (
-	"crypto/rand"
-	"encoding/hex"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -41,12 +40,12 @@ type Options struct {
 	// plaintexts under different passwords.
 	AllowLegacy bool
 
-	// EncryptNames, when used with Encrypt, stores each file under a
-	// random name at the destination and embeds the original base
-	// name (encrypted) in the container instead. Decrypt automatically
-	// restores the original name for any file that has one embedded,
-	// regardless of whether this flag is set.
+	// EncryptNames, when used with Encrypt, stores each file under a stable
+	// keyed hash of its archive-relative path and embeds the original base
+	// name (encrypted) in the container. Decrypt automatically restores the
+	// original name for any file that has one embedded.
 	EncryptNames bool
+	nameKey      []byte
 	// Threads is the maximum number of independent files copied at once during
 	// recursive transfers. Values less than one are treated as one.
 	Threads int
@@ -102,7 +101,130 @@ func Run(src, dst Endpoint, opts Options) error {
 		return fmt.Errorf("prepare destination %q: %w", dst.FS.Dir(dstPath), err)
 	}
 	defer release()
-	return copyFile(src.FS, src.Path, dstFS, dstPath, opts)
+	if opts.Encrypt && opts.EncryptNames {
+		nameKey, err := prepareNameArchive(dstFS, dst.FS.Dir(dstPath), opts.Password)
+		if err != nil {
+			return err
+		}
+		defer clear(nameKey)
+		opts.nameKey = nameKey
+	}
+	return copyFile(src.FS, src.Path, dstFS, dstPath, src.FS.Base(src.Path), opts)
+}
+
+const nameArchiveMetadataFile = ".ers-archive"
+
+// prepareNameArchive loads the stable namespace for an existing name-hiding
+// archive or creates it for an empty destination. Refusing a non-empty
+// unmarked destination is intentional: older ers versions used a fresh random
+// name on every upload, and silently adding a namespace marker there would
+// preserve the duplicate/stale-restore problem this format prevents.
+func prepareNameArchive(fsys efs.FS, root string, password []byte) ([]byte, error) {
+	metadataPath := fsys.Join(root, nameArchiveMetadataFile)
+	if _, err := fsys.Lstat(metadataPath); err == nil {
+		return readNameArchiveKey(fsys, metadataPath, password)
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("inspect name archive metadata %q: %w", metadataPath, err)
+	}
+
+	entries, err := fsys.ReadDir(root)
+	if err != nil {
+		return nil, fmt.Errorf("inspect name archive destination %q: %w", root, err)
+	}
+	if len(entries) != 0 {
+		// Another process may have won the marker-creation race after our first
+		// Lstat. Reuse its namespace if so; otherwise fail closed.
+		if _, statErr := fsys.Lstat(metadataPath); statErr == nil {
+			return readNameArchiveKey(fsys, metadataPath, password)
+		}
+		return nil, fmt.Errorf("cannot use --encrypt-names with non-empty unmarked destination %q; use a fresh destination (legacy random-name archives must be decrypted and re-uploaded)", root)
+	}
+
+	metadata, nameKey, err := cipher.NewNameArchive(password)
+	if err != nil {
+		return nil, fmt.Errorf("create name archive metadata: %w", err)
+	}
+	w, err := fsys.CreateExclusive(metadataPath)
+	if err != nil {
+		clear(nameKey)
+		// CreateExclusive makes concurrent initialization safe: the loser
+		// opens and validates the namespace established by the winner.
+		if _, statErr := fsys.Lstat(metadataPath); statErr == nil {
+			return readNameArchiveKey(fsys, metadataPath, password)
+		}
+		return nil, fmt.Errorf("create name archive metadata %q: %w", metadataPath, err)
+	}
+	_, writeErr := io.Copy(w, bytes.NewReader(metadata))
+	closeErr := w.Close()
+	if writeErr != nil || closeErr != nil {
+		clear(nameKey)
+		_ = fsys.Remove(metadataPath)
+		if writeErr != nil {
+			return nil, fmt.Errorf("write name archive metadata %q: %w", metadataPath, writeErr)
+		}
+		return nil, fmt.Errorf("finalize name archive metadata %q: %w", metadataPath, closeErr)
+	}
+	return nameKey, nil
+}
+
+func readNameArchiveKey(fsys efs.FS, metadataPath string, password []byte) ([]byte, error) {
+	info, err := fsys.Lstat(metadataPath)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir || info.IsSymlink {
+		return nil, fmt.Errorf("name archive metadata %q is not a regular file", metadataPath)
+	}
+	r, err := fsys.Open(metadataPath)
+	if err != nil {
+		return nil, err
+	}
+	metadata, readErr := io.ReadAll(io.LimitReader(r, int64(cipher.NameArchiveMetadataSize+1)))
+	closeErr := r.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	nameKey, err := cipher.OpenNameArchive(metadata, password)
+	if err != nil {
+		return nil, fmt.Errorf("open name archive metadata %q: %w", metadataPath, err)
+	}
+	return nameKey, nil
+}
+
+// sourceHasNameArchive recognizes and authenticates the root metadata marker
+// so recursive decryption can omit it from the restored plaintext tree. A
+// normal encrypted file that merely happens to be named .ers-archive remains
+// a regular input because its contents begin with ERS1/ERS2, not ERSA1.
+func sourceHasNameArchive(fsys efs.FS, root string, password []byte) (bool, error) {
+	metadataPath := fsys.Join(root, nameArchiveMetadataFile)
+	info, err := fsys.Lstat(metadataPath)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil || info.IsDir || info.IsSymlink {
+		return false, nil
+	}
+	r, err := fsys.Open(metadataPath)
+	if err != nil {
+		return false, fmt.Errorf("open possible name archive metadata %q: %w", metadataPath, err)
+	}
+	metadata, readErr := io.ReadAll(io.LimitReader(r, int64(cipher.NameArchiveMetadataSize+1)))
+	_ = r.Close()
+	if readErr != nil {
+		return false, fmt.Errorf("read possible name archive metadata %q: %w", metadataPath, readErr)
+	}
+	if !bytes.HasPrefix(metadata, []byte(cipher.NameArchiveMagic)) {
+		return false, nil
+	}
+	nameKey, err := cipher.OpenNameArchive(metadata, password)
+	if err != nil {
+		return false, fmt.Errorf("open name archive metadata %q: %w", metadataPath, err)
+	}
+	clear(nameKey)
+	return true, nil
 }
 
 // copyDir recreates the source directory tree at dst and copies its files
@@ -115,8 +237,27 @@ func copyDir(src, dst Endpoint, opts Options) error {
 	if err := dst.FS.MkdirAll(dst.Path); err != nil {
 		return fmt.Errorf("create destination directory %q: %w", dst.Path, err)
 	}
+	if opts.Encrypt && opts.EncryptNames {
+		nameKey, err := prepareNameArchive(dst.FS, dst.Path, opts.Password)
+		if err != nil {
+			return err
+		}
+		defer clear(nameKey)
+		opts.nameKey = nameKey
+	}
+	skipNameArchiveMetadata := false
+	if opts.Decrypt {
+		var err error
+		skipNameArchiveMetadata, err = sourceHasNameArchive(src.FS, src.Path, opts.Password)
+		if err != nil {
+			return err
+		}
+	}
 	workers := startFileWorkers(opts.Threads, src.FS, dst.FS, opts)
 	walkErr := walk(src.FS, src.Path, "", workers.stop, func(relPath string, info efs.FileInfo) error {
+		if skipNameArchiveMetadata && relPath == nameArchiveMetadataFile {
+			return nil
+		}
 		dstPath := dst.FS.Join(dst.Path, relPath)
 		if info.IsDir {
 			return dst.FS.MkdirAll(dstPath)
@@ -124,6 +265,7 @@ func copyDir(src, dst Endpoint, opts Options) error {
 		return workers.submit(fileJob{
 			srcPath: src.FS.Join(src.Path, relPath),
 			dstPath: dstPath,
+			relPath: relPath,
 		})
 	})
 	if walkErr != nil && !errors.Is(walkErr, errFileWorkStopped) {
@@ -135,6 +277,7 @@ func copyDir(src, dst Endpoint, opts Options) error {
 type fileJob struct {
 	srcPath string
 	dstPath string
+	relPath string
 }
 
 var errFileWorkStopped = errors.New("file transfer stopped")
@@ -170,7 +313,7 @@ func startFileWorkers(threadCount int, srcFS, dstFS efs.FS, opts Options) *fileW
 					if !ok {
 						return
 					}
-					if err := copyFile(srcFS, job.srcPath, dstFS, job.dstPath, opts); err != nil {
+					if err := copyFile(srcFS, job.srcPath, dstFS, job.dstPath, job.relPath, opts); err != nil {
 						workers.fail(err)
 						return
 					}
@@ -274,9 +417,10 @@ func walk(fsys efs.FS, root, rel string, stop <-chan struct{}, fn func(relPath s
 // copyFile atomically copies one regular file, optionally transforming its
 // contents. Output is written to a restricted temporary file and renamed only
 // after the transform succeeds. EncryptNames replaces the destination base
-// name with a random name and embeds the original name in the ciphertext;
-// decryption restores a validated embedded name before the final rename.
-func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath string, opts Options) error {
+// name with a stable keyed hash of archiveRelativePath and embeds the original
+// name in the ciphertext; decryption restores a validated embedded name before
+// the final rename.
+func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath, archiveRelativePath string, opts Options) error {
 	if srcInfo, err := srcFS.Lstat(srcPath); err != nil {
 		return fmt.Errorf("stat source %q: %w", srcPath, err)
 	} else if srcInfo.IsSymlink {
@@ -286,11 +430,11 @@ func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath string, opts O
 	embedName := ""
 	if opts.Encrypt && opts.EncryptNames {
 		embedName = srcFS.Base(srcPath)
-		randomName, err := randomFileName()
+		obfuscatedName, err := cipher.ObfuscatedName(opts.nameKey, archiveRelativePath)
 		if err != nil {
-			return fmt.Errorf("generate random name for %q: %w", srcPath, err)
+			return fmt.Errorf("obfuscate name for %q: %w", srcPath, err)
 		}
-		dstPath = dstFS.Join(dstFS.Dir(dstPath), randomName)
+		dstPath = dstFS.Join(dstFS.Dir(dstPath), obfuscatedName)
 	}
 
 	finalPath := dstPath
@@ -365,15 +509,4 @@ func transferContents(dst io.Writer, src io.Reader, opts Options, embedName stri
 		_, err := io.Copy(dst, src)
 		return "", err
 	}
-}
-
-// randomFileName returns a random, opaque destination file name (no
-// extension or other metadata) suitable for storing a file whose real
-// name is being hidden via EncryptNames.
-func randomFileName() (string, error) {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
 }
