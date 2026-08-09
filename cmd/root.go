@@ -17,11 +17,12 @@ import (
 )
 
 var (
-	flagRecursive bool
-	flagEncrypt   bool
-	flagDecrypt   bool
-	flagCypher    string
-	flagVerbose   bool
+	flagRecursive    bool
+	flagEncrypt      bool
+	flagDecrypt      bool
+	flagCypher       string
+	flagEncryptNames bool
+	flagVerbose      bool
 )
 
 func newRootCmd() *cobra.Command {
@@ -49,6 +50,7 @@ Examples:
 	root.Flags().BoolVar(&flagEncrypt, "encrypt", false, "encrypt the file(s) client-side before sending")
 	root.Flags().BoolVar(&flagDecrypt, "decrypt", false, "decrypt the file(s) client-side as they're received")
 	root.Flags().StringVar(&flagCypher, "cypher", "aes256", "cipher to use with --encrypt/--decrypt (aes128, aes256, chacha20)")
+	root.Flags().BoolVar(&flagEncryptNames, "encrypt-names", false, "store encrypted files under random names, embedding the original name in the ciphertext (restored automatically on --decrypt)")
 	root.Flags().BoolVarP(&flagVerbose, "verbose", "v", false, "print each file as it's copied")
 
 	return root
@@ -62,6 +64,9 @@ func Execute() error {
 func runCopy(c *cobra.Command, args []string) error {
 	if flagEncrypt && flagDecrypt {
 		return fmt.Errorf("--encrypt and --decrypt cannot be used together")
+	}
+	if flagEncryptNames && !flagEncrypt {
+		return fmt.Errorf("--encrypt-names requires --encrypt")
 	}
 
 	srcSpec := pathspec.Parse(args[0])
@@ -109,13 +114,14 @@ func runCopy(c *cobra.Command, args []string) error {
 	defer closeDst()
 
 	opts := transfer.Options{
-		Recursive: flagRecursive,
-		Encrypt:   flagEncrypt,
-		Decrypt:   flagDecrypt,
-		Suite:     suite,
-		Password:  password,
-		Verbose:   flagVerbose,
-		Out:       os.Stdout,
+		Recursive:    flagRecursive,
+		Encrypt:      flagEncrypt,
+		Decrypt:      flagDecrypt,
+		Suite:        suite,
+		Password:     password,
+		EncryptNames: flagEncryptNames,
+		Verbose:      flagVerbose,
+		Out:          os.Stdout,
 	}
 	return transfer.Run(src, dst, opts)
 }

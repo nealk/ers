@@ -38,7 +38,12 @@ type FS interface {
 	Join(elem ...string) string
 	// Base returns the last element of path.
 	Base(path string) string
+	// Dir returns all but the last element of path.
+	Dir(path string) string
 	// Remove deletes the file at path. Used to clean up partially
 	// written output after a failed transfer.
 	Remove(path string) error
+	// Rename renames (moves) oldPath to newPath. Used to restore a
+	// file's original name after decrypting a name-obfuscated file.
+	Rename(oldPath, newPath string) error
 }

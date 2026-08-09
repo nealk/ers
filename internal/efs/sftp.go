@@ -78,6 +78,14 @@ func (s SFTP) Base(p string) string {
 	return path.Base(p)
 }
 
+func (s SFTP) Dir(p string) string {
+	return path.Dir(p)
+}
+
 func (s SFTP) Remove(p string) error {
 	return s.client.Remove(p)
+}
+
+func (s SFTP) Rename(oldPath, newPath string) error {
+	return s.client.Rename(oldPath, newPath)
 }

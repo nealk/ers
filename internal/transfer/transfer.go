@@ -4,6 +4,8 @@
 package transfer
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -25,6 +27,13 @@ type Options struct {
 	Decrypt   bool
 	Suite     cipher.Suite
 	Password  []byte
+
+	// EncryptNames, when used with Encrypt, stores each file under a
+	// random name at the destination and embeds the original base
+	// name (encrypted) in the container instead. Decrypt automatically
+	// restores the original name for any file that has one embedded,
+	// regardless of whether this flag is set.
+	EncryptNames bool
 
 	Verbose bool
 	Out     io.Writer
@@ -100,6 +109,16 @@ func walk(fsys efs.FS, root, rel string, fn func(relPath string, info efs.FileIn
 }
 
 func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath string, opts Options) error {
+	embedName := ""
+	if opts.Encrypt && opts.EncryptNames {
+		embedName = srcFS.Base(srcPath)
+		randomName, err := randomFileName()
+		if err != nil {
+			return fmt.Errorf("generate random name for %q: %w", srcPath, err)
+		}
+		dstPath = dstFS.Join(dstFS.Dir(dstPath), randomName)
+	}
+
 	if opts.Verbose {
 		fmt.Fprintf(opts.Out, "%s -> %s\n", srcPath, dstPath)
 	}
@@ -124,7 +143,8 @@ func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath string, opts O
 		return fmt.Errorf("create %q: %w", dstPath, err)
 	}
 
-	if err := transferContents(dst, src, opts); err != nil {
+	recoveredName, err := transferContents(dst, src, opts, embedName)
+	if err != nil {
 		dst.Close()
 		_ = dstFS.Remove(dstPath) // best-effort cleanup of partial output
 		return fmt.Errorf("copy %q to %q: %w", srcPath, dstPath, err)
@@ -133,19 +153,46 @@ func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath string, opts O
 		_ = dstFS.Remove(dstPath)
 		return fmt.Errorf("finalize %q: %w", dstPath, err)
 	}
+
+	if recoveredName != "" {
+		restoredPath := dstFS.Join(dstFS.Dir(dstPath), recoveredName)
+		if restoredPath != dstPath {
+			if err := dstFS.Rename(dstPath, restoredPath); err != nil {
+				return fmt.Errorf("restore original name for %q: %w", dstPath, err)
+			}
+			if opts.Verbose {
+				fmt.Fprintf(opts.Out, "  restored name -> %s\n", restoredPath)
+			}
+		}
+	}
 	return nil
 }
 
-func transferContents(dst io.Writer, src io.Reader, opts Options) error {
+// transferContents copies (optionally encrypting/decrypting) src into
+// dst. embedName, when non-empty, is embedded in the ciphertext during
+// encryption. The returned name is the original file name recovered
+// during decryption, if the container had one embedded ("" otherwise).
+func transferContents(dst io.Writer, src io.Reader, opts Options, embedName string) (string, error) {
 	switch {
 	case opts.Encrypt:
-		return cipher.Encrypt(dst, src, opts.Suite, opts.Password)
+		return "", cipher.Encrypt(dst, src, opts.Suite, opts.Password, embedName)
 	case opts.Decrypt:
 		return cipher.Decrypt(dst, src, opts.Password)
 	default:
 		_, err := io.Copy(dst, src)
-		return err
+		return "", err
 	}
+}
+
+// randomFileName returns a random, opaque destination file name (no
+// extension or other metadata) suitable for storing a file whose real
+// name is being hidden via EncryptNames.
+func randomFileName() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }
 
 // identical reports whether dst already contains the same content as

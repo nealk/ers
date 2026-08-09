@@ -40,6 +40,7 @@ Flags:
 | `--encrypt`         | Encrypt the file(s) client-side before writing to the destination  |
 | `--decrypt`         | Decrypt the file(s) client-side as they're read from the source    |
 | `--cypher <name>`   | Cipher to use: `aes128`, `aes256` (default), or `chacha20`         |
+| `--encrypt-names`   | With `--encrypt`, store files under random names and embed the original name (encrypted) in the container; restored automatically on `--decrypt` |
 | `-v`, `--verbose`   | Print each file as it's copied                                     |
 
 ### Examples
@@ -61,6 +62,13 @@ ers user@server:/path/to/source/file.txt /path/to/local/destination --decrypt --
 
 # Recursively download and decrypt a whole directory
 ers -r user@server:/path/to/source/ /path/to/local/destination --decrypt --cypher aes128
+
+# Encrypt and also hide the original file names: each file is stored
+# remotely under a random name, with its real name embedded (encrypted)
+# inside the container. --decrypt automatically restores the original
+# names, no extra flag needed on the way back.
+ers -r /path/to/source/ user@server:/path/to/destination --encrypt --encrypt-names
+ers -r user@server:/path/to/destination /path/to/restored --decrypt
 ```
 
 ## Security notes
@@ -75,6 +83,13 @@ ers -r user@server:/path/to/source/ /path/to/local/destination --decrypt --cyphe
   binds it to being (or not being) the last chunk, so truncating or
   appending to an encrypted file is always detected on decrypt rather
   than silently producing corrupt output.
+- `--encrypt-names` hides file names, not directory structure: each
+  file's original base name is sealed inside the container with the
+  same AEAD key (under a nonce that can never collide with content
+  chunks) and the file itself is written under a random name; subdirectory
+  names/layout are left as-is. `--decrypt` recovers the embedded name
+  automatically and renames the output, overwriting whatever
+  destination name was used during the copy.
 - SSH host keys are verified against `~/.ssh/known_hosts`, prompting to
   trust new hosts on first connect (like OpenSSH) and refusing to
   connect if a known host's key ever changes.

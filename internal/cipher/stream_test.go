@@ -17,12 +17,12 @@ func TestEncryptDecryptRoundTrip(t *testing.T) {
 			}
 
 			var encrypted bytes.Buffer
-			if err := Encrypt(&encrypted, bytes.NewReader(plaintext), suite, []byte("correct horse battery staple")); err != nil {
+			if err := Encrypt(&encrypted, bytes.NewReader(plaintext), suite, []byte("correct horse battery staple"), ""); err != nil {
 				t.Fatalf("suite=%v size=%d: Encrypt: %v", suite, size, err)
 			}
 
 			var decrypted bytes.Buffer
-			if err := Decrypt(&decrypted, bytes.NewReader(encrypted.Bytes()), []byte("correct horse battery staple")); err != nil {
+			if _, err := Decrypt(&decrypted, bytes.NewReader(encrypted.Bytes()), []byte("correct horse battery staple")); err != nil {
 				t.Fatalf("suite=%v size=%d: Decrypt: %v", suite, size, err)
 			}
 
@@ -35,12 +35,12 @@ func TestEncryptDecryptRoundTrip(t *testing.T) {
 
 func TestDecryptWrongPassword(t *testing.T) {
 	var encrypted bytes.Buffer
-	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("right")); err != nil {
+	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("right"), ""); err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
 
 	var out bytes.Buffer
-	err := Decrypt(&out, bytes.NewReader(encrypted.Bytes()), []byte("wrong"))
+	_, err := Decrypt(&out, bytes.NewReader(encrypted.Bytes()), []byte("wrong"))
 	if err == nil {
 		t.Fatal("expected error decrypting with wrong password, got nil")
 	}
@@ -49,7 +49,7 @@ func TestDecryptWrongPassword(t *testing.T) {
 func TestDecryptTruncationDetected(t *testing.T) {
 	plaintext := make([]byte, ChunkSize+1000) // forces 2 chunks
 	var encrypted bytes.Buffer
-	if err := Encrypt(&encrypted, bytes.NewReader(plaintext), AES256GCM, []byte("pw")); err != nil {
+	if err := Encrypt(&encrypted, bytes.NewReader(plaintext), AES256GCM, []byte("pw"), ""); err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
 
@@ -57,7 +57,7 @@ func TestDecryptTruncationDetected(t *testing.T) {
 	truncated := encrypted.Bytes()[:HeaderSize+4+ChunkSize+16]
 
 	var out bytes.Buffer
-	err := Decrypt(&out, bytes.NewReader(truncated), []byte("pw"))
+	_, err := Decrypt(&out, bytes.NewReader(truncated), []byte("pw"))
 	if err == nil {
 		t.Fatal("expected truncation to be detected, got nil error")
 	}
@@ -65,15 +65,62 @@ func TestDecryptTruncationDetected(t *testing.T) {
 
 func TestDecryptAppendedGarbageDetected(t *testing.T) {
 	var encrypted bytes.Buffer
-	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("pw")); err != nil {
+	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("pw"), ""); err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
 	tampered := append(encrypted.Bytes(), 0, 0, 0, 4, 1, 2, 3, 4)
 
 	var out bytes.Buffer
-	err := Decrypt(&out, bytes.NewReader(tampered), []byte("pw"))
+	_, err := Decrypt(&out, bytes.NewReader(tampered), []byte("pw"))
 	if err == nil {
 		t.Fatal("expected appended garbage to be detected, got nil error")
+	}
+}
+
+func TestEncryptDecryptEmbeddedName(t *testing.T) {
+	var encrypted bytes.Buffer
+	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("pw"), "secret-plans.pdf"); err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+
+	var out bytes.Buffer
+	name, err := Decrypt(&out, bytes.NewReader(encrypted.Bytes()), []byte("pw"))
+	if err != nil {
+		t.Fatalf("Decrypt: %v", err)
+	}
+	if name != "secret-plans.pdf" {
+		t.Fatalf("got recovered name %q, want %q", name, "secret-plans.pdf")
+	}
+	if out.String() != "hello world" {
+		t.Fatalf("got content %q, want %q", out.String(), "hello world")
+	}
+}
+
+func TestDecryptNoEmbeddedNameReturnsEmpty(t *testing.T) {
+	var encrypted bytes.Buffer
+	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("pw"), ""); err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+
+	var out bytes.Buffer
+	name, err := Decrypt(&out, bytes.NewReader(encrypted.Bytes()), []byte("pw"))
+	if err != nil {
+		t.Fatalf("Decrypt: %v", err)
+	}
+	if name != "" {
+		t.Fatalf("got recovered name %q, want empty", name)
+	}
+}
+
+func TestDecryptEmbeddedNameWrongPasswordFails(t *testing.T) {
+	var encrypted bytes.Buffer
+	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("right"), "secret.txt"); err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+
+	var out bytes.Buffer
+	if _, err := Decrypt(&out, bytes.NewReader(encrypted.Bytes()), []byte("wrong")); err == nil {
+		t.Fatal("expected error decrypting embedded name with wrong password, got nil")
 	}
 }
 
