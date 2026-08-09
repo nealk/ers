@@ -25,7 +25,7 @@ func TestEncryptDecryptRoundTrip(t *testing.T) {
 			}
 
 			var decrypted bytes.Buffer
-			if _, err := Decrypt(&decrypted, bytes.NewReader(encrypted.Bytes()), []byte("correct horse battery staple")); err != nil {
+			if _, err := Decrypt(&decrypted, bytes.NewReader(encrypted.Bytes()), []byte("correct horse battery staple"), DecryptOptions{}); err != nil {
 				t.Fatalf("suite=%v size=%d: Decrypt: %v", suite, size, err)
 			}
 
@@ -50,7 +50,7 @@ func TestEncryptDecryptCompressedRoundTrip(t *testing.T) {
 		}
 
 		var decrypted bytes.Buffer
-		name, err := Decrypt(&decrypted, bytes.NewReader(encrypted.Bytes()), []byte("correct horse battery staple"))
+		name, err := Decrypt(&decrypted, bytes.NewReader(encrypted.Bytes()), []byte("correct horse battery staple"), DecryptOptions{})
 		if err != nil {
 			t.Fatalf("suite=%v: Decrypt: %v", suite, err)
 		}
@@ -71,7 +71,7 @@ func TestDecryptRejectsTamperedCompressionFlag(t *testing.T) {
 	tampered := append([]byte(nil), encrypted.Bytes()...)
 	tampered[len(Magic)] &^= versionCompressed
 
-	if _, err := Decrypt(io.Discard, bytes.NewReader(tampered), []byte("pw")); err == nil {
+	if _, err := Decrypt(io.Discard, bytes.NewReader(tampered), []byte("pw"), DecryptOptions{}); err == nil {
 		t.Fatal("expected tampered compression flag to be rejected")
 	}
 }
@@ -83,7 +83,7 @@ func TestDecryptWrongPassword(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	_, err := Decrypt(&out, bytes.NewReader(encrypted.Bytes()), []byte("wrong"))
+	_, err := Decrypt(&out, bytes.NewReader(encrypted.Bytes()), []byte("wrong"), DecryptOptions{})
 	if err == nil {
 		t.Fatal("expected error decrypting with wrong password, got nil")
 	}
@@ -100,7 +100,7 @@ func TestDecryptTruncationDetected(t *testing.T) {
 	truncated := encrypted.Bytes()[:HeaderSize+4+ChunkSize+16]
 
 	var out bytes.Buffer
-	_, err := Decrypt(&out, bytes.NewReader(truncated), []byte("pw"))
+	_, err := Decrypt(&out, bytes.NewReader(truncated), []byte("pw"), DecryptOptions{})
 	if err == nil {
 		t.Fatal("expected truncation to be detected, got nil error")
 	}
@@ -114,7 +114,7 @@ func TestDecryptAppendedGarbageDetected(t *testing.T) {
 	tampered := append(encrypted.Bytes(), 0, 0, 0, 4, 1, 2, 3, 4)
 
 	var out bytes.Buffer
-	_, err := Decrypt(&out, bytes.NewReader(tampered), []byte("pw"))
+	_, err := Decrypt(&out, bytes.NewReader(tampered), []byte("pw"), DecryptOptions{})
 	if err == nil {
 		t.Fatal("expected appended garbage to be detected, got nil error")
 	}
@@ -127,7 +127,7 @@ func TestEncryptDecryptEmbeddedName(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	name, err := Decrypt(&out, bytes.NewReader(encrypted.Bytes()), []byte("pw"))
+	name, err := Decrypt(&out, bytes.NewReader(encrypted.Bytes()), []byte("pw"), DecryptOptions{})
 	if err != nil {
 		t.Fatalf("Decrypt: %v", err)
 	}
@@ -146,7 +146,7 @@ func TestDecryptNoEmbeddedNameReturnsEmpty(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	name, err := Decrypt(&out, bytes.NewReader(encrypted.Bytes()), []byte("pw"))
+	name, err := Decrypt(&out, bytes.NewReader(encrypted.Bytes()), []byte("pw"), DecryptOptions{})
 	if err != nil {
 		t.Fatalf("Decrypt: %v", err)
 	}
@@ -162,7 +162,7 @@ func TestDecryptEmbeddedNameWrongPasswordFails(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if _, err := Decrypt(&out, bytes.NewReader(encrypted.Bytes()), []byte("wrong")); err == nil {
+	if _, err := Decrypt(&out, bytes.NewReader(encrypted.Bytes()), []byte("wrong"), DecryptOptions{}); err == nil {
 		t.Fatal("expected error decrypting embedded name with wrong password, got nil")
 	}
 }
@@ -178,7 +178,7 @@ func TestDecryptRejectsExcessiveScryptCostBeforeKDF(t *testing.T) {
 	tampered[paramsOffset] = maxScryptLogN
 	tampered[paramsOffset+1] = maxScryptR
 
-	_, err := Decrypt(io.Discard, bytes.NewReader(tampered), []byte("pw"))
+	_, err := Decrypt(io.Discard, bytes.NewReader(tampered), []byte("pw"), DecryptOptions{})
 	if err == nil || !strings.Contains(err.Error(), "too much memory") {
 		t.Fatalf("Decrypt error = %v, want excessive-memory rejection", err)
 	}
@@ -193,7 +193,7 @@ func TestDecryptRejectsOversizedChunkBeforeAllocation(t *testing.T) {
 	tampered := append([]byte(nil), encrypted.Bytes()...)
 	binary.BigEndian.PutUint32(tampered[HeaderSize:], ^uint32(0))
 
-	_, err := Decrypt(io.Discard, bytes.NewReader(tampered), []byte("pw"))
+	_, err := Decrypt(io.Discard, bytes.NewReader(tampered), []byte("pw"), DecryptOptions{})
 	if err == nil || !strings.Contains(err.Error(), "invalid encrypted chunk length") {
 		t.Fatalf("Decrypt error = %v, want invalid-chunk rejection", err)
 	}
