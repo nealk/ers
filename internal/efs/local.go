@@ -72,6 +72,14 @@ func (Local) Base(path string) string {
 	return filepath.Base(path)
 }
 
+func (Local) Dir(path string) string {
+	return filepath.Dir(path)
+}
+
 func (Local) Remove(path string) error {
 	return os.Remove(path)
+}
+
+func (Local) Rename(oldPath, newPath string) error {
+	return os.Rename(oldPath, newPath)
 }

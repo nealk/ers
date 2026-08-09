@@ -4,24 +4,30 @@
 // File format (all integers big-endian):
 //
 //	4 bytes  magic   "ERS1"
-//	1 byte   version (currently 1)
+//	1 byte   version (1 = plain, 2 = original filename embedded)
 //	1 byte   suite id
 //	16 bytes scrypt salt
 //	1 byte   scrypt log2(N)
 //	1 byte   scrypt r
 //	1 byte   scrypt p
+//	...      if version == 2, an embedded-name block:
+//	           2 bytes  ciphertext length (including AEAD tag)
+//	           N bytes  ciphertext of the original file's base name,
+//	                    sealed with the name-blob nonce (see below)
 //	...      sequence of chunks, each:
 //	           4 bytes  ciphertext length (including AEAD tag)
 //	           N bytes  ciphertext
 //
-// Each chunk is sealed with a 12-byte nonce built from an 11-byte
-// big-endian chunk counter followed by a 1-byte "final chunk" flag
-// (0x00, or 0x01 for the last chunk). Because the AEAD key is derived
-// fresh per file via a random salt, and the counter+flag pair is never
-// reused for a given key, nonces are never reused. The final-chunk flag
-// binds the last ciphertext chunk to being the actual end of the
-// stream, which prevents truncation attacks (STREAM construction, as
-// used by age/saltpack/Tink).
+// Each content chunk is sealed with a 12-byte nonce built from an
+// 11-byte big-endian chunk counter followed by a 1-byte "final chunk"
+// flag (0x00, or 0x01 for the last chunk). The embedded-name block (if
+// present) is sealed with a dedicated nonce that can never collide with
+// a content chunk's nonce (see nameBlobNonce). Because the AEAD key is
+// derived fresh per file via a random salt, and nonces are never reused
+// for a given key, this is safe. The final-chunk flag binds the last
+// ciphertext chunk to being the actual end of the stream, which
+// prevents truncation attacks (STREAM construction, as used by
+// age/saltpack/Tink).
 package cipher
 
 import (
@@ -45,13 +51,19 @@ const (
 
 // Magic bytes and header layout constants.
 const (
-	Magic      = "ERS1"
-	Version    = 1
-	SaltSize   = 16
-	NonceSize  = 12
-	HeaderSize = len(Magic) + 1 + 1 + SaltSize + 3
+	Magic = "ERS1"
+	// VersionPlain is the original container format: no embedded name.
+	VersionPlain = 1
+	// VersionNamed additionally embeds the original file's base name,
+	// encrypted, immediately after the fixed header fields below.
+	VersionNamed = 2
+	SaltSize     = 16
+	NonceSize    = 12
+	HeaderSize   = len(Magic) + 1 + 1 + SaltSize + 3
 	// ChunkSize is the plaintext size of each encrypted chunk.
 	ChunkSize = 1 << 20 // 1 MiB
+	// MaxNameLen is the largest original file name ers will embed.
+	MaxNameLen = 1<<16 - 1
 )
 
 // scrypt cost parameters. N is stored as log2(N) in the file header so
@@ -143,5 +155,15 @@ func chunkNonce(counter uint64, final bool) [NonceSize]byte {
 	if final {
 		nonce[11] = 1
 	}
+	return nonce
+}
+
+// nameBlobNonce returns the fixed nonce used to seal the embedded
+// original-name block, if present. Content chunk nonces (chunkNonce)
+// only ever set the final byte to 0 or 1, so using 2 here guarantees
+// this nonce is never reused for the same key by a content chunk.
+func nameBlobNonce() [NonceSize]byte {
+	var nonce [NonceSize]byte
+	nonce[11] = 2
 	return nonce
 }

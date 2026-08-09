@@ -9,16 +9,28 @@ import (
 )
 
 // Encrypt reads plaintext from r, encrypts it with suite using a key
-// derived from password, and writes the ers container format to w.
-func Encrypt(w io.Writer, r io.Reader, suite Suite, password []byte) error {
+// derived from password, and writes the ers container format to w. If
+// name is non-empty, it is embedded (encrypted) in the container so
+// Decrypt can recover the file's original name even if it was stored
+// under a randomized/obfuscated name.
+func Encrypt(w io.Writer, r io.Reader, suite Suite, password []byte, name string) error {
+	if len(name) > MaxNameLen {
+		return fmt.Errorf("name %q is too long to embed (%d bytes, max %d)", name, len(name), MaxNameLen)
+	}
+
 	salt, err := randomSalt()
 	if err != nil {
 		return fmt.Errorf("generate salt: %w", err)
 	}
 
+	version := byte(VersionPlain)
+	if name != "" {
+		version = VersionNamed
+	}
+
 	header := make([]byte, 0, HeaderSize)
 	header = append(header, Magic...)
-	header = append(header, Version, byte(suite))
+	header = append(header, version, byte(suite))
 	header = append(header, salt...)
 	header = append(header, scryptLogN, scryptR, scryptP)
 	if _, err := w.Write(header); err != nil {
@@ -32,6 +44,19 @@ func Encrypt(w io.Writer, r io.Reader, suite Suite, password []byte) error {
 	aead, err := suite.newAEAD(key)
 	if err != nil {
 		return fmt.Errorf("init cipher: %w", err)
+	}
+
+	if name != "" {
+		nonce := nameBlobNonce()
+		nameCipher := aead.Seal(nil, nonce[:], []byte(name), nil)
+		var lenBuf [2]byte
+		binary.BigEndian.PutUint16(lenBuf[:], uint16(len(nameCipher)))
+		if _, err := w.Write(lenBuf[:]); err != nil {
+			return fmt.Errorf("write name length: %w", err)
+		}
+		if _, err := w.Write(nameCipher); err != nil {
+			return fmt.Errorf("write embedded name: %w", err)
+		}
 	}
 
 	return encryptChunks(w, r, aead)
@@ -82,20 +107,22 @@ func sealChunk(w io.Writer, aead cipher.AEAD, counter uint64, plaintext []byte, 
 }
 
 // Decrypt reads an ers container from r, decrypts it using a key derived
-// from password, and writes the recovered plaintext to w.
-func Decrypt(w io.Writer, r io.Reader, password []byte) error {
+// from password, and writes the recovered plaintext to w. It returns
+// the original file name if one was embedded by Encrypt (i.e. the
+// container was written with a non-empty name), or "" otherwise.
+func Decrypt(w io.Writer, r io.Reader, password []byte) (string, error) {
 	header := make([]byte, HeaderSize)
 	if _, err := io.ReadFull(r, header); err != nil {
-		return fmt.Errorf("read header: %w", err)
+		return "", fmt.Errorf("read header: %w", err)
 	}
 	if !bytes.Equal(header[:len(Magic)], []byte(Magic)) {
-		return fmt.Errorf("not an ers-encrypted file (bad magic)")
+		return "", fmt.Errorf("not an ers-encrypted file (bad magic)")
 	}
 	off := len(Magic)
 	version := header[off]
 	off++
-	if version != Version {
-		return fmt.Errorf("unsupported ers container version %d", version)
+	if version != VersionPlain && version != VersionNamed {
+		return "", fmt.Errorf("unsupported ers container version %d", version)
 	}
 	suite := Suite(header[off])
 	off++
@@ -107,14 +134,35 @@ func Decrypt(w io.Writer, r io.Reader, password []byte) error {
 
 	key, err := deriveKey(suite, password, salt, logN, r8, p)
 	if err != nil {
-		return fmt.Errorf("derive key: %w", err)
+		return "", fmt.Errorf("derive key: %w", err)
 	}
 	aead, err := suite.newAEAD(key)
 	if err != nil {
-		return fmt.Errorf("init cipher: %w", err)
+		return "", fmt.Errorf("init cipher: %w", err)
 	}
 
-	return decryptChunks(w, r, aead)
+	var name string
+	if version == VersionNamed {
+		lenBuf := make([]byte, 2)
+		if _, err := io.ReadFull(r, lenBuf); err != nil {
+			return "", fmt.Errorf("read embedded name length: %w", err)
+		}
+		nameCipher := make([]byte, binary.BigEndian.Uint16(lenBuf))
+		if _, err := io.ReadFull(r, nameCipher); err != nil {
+			return "", fmt.Errorf("read embedded name: %w", err)
+		}
+		nonce := nameBlobNonce()
+		namePlain, aerr := aead.Open(nil, nonce[:], nameCipher, nil)
+		if aerr != nil {
+			return "", fmt.Errorf("decryption failed (wrong password or corrupted/truncated data)")
+		}
+		name = string(namePlain)
+	}
+
+	if err := decryptChunks(w, r, aead); err != nil {
+		return "", err
+	}
+	return name, nil
 }
 
 func decryptChunks(w io.Writer, r io.Reader, aead cipher.AEAD) error {
