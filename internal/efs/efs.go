@@ -1,0 +1,44 @@
+// Package efs defines a minimal filesystem abstraction implemented by
+// both the local disk and remote SFTP servers, so the transfer engine
+// can treat local and remote endpoints uniformly.
+package efs
+
+import (
+	"io"
+	"os"
+	"time"
+)
+
+// FileInfo is a minimal, platform/protocol independent stat result.
+type FileInfo struct {
+	Name    string
+	Size    int64
+	Mode    os.FileMode
+	ModTime time.Time
+	IsDir   bool
+}
+
+// FS is implemented by both the local filesystem and a remote SFTP
+// connection.
+type FS interface {
+	// Stat returns file info for path. The returned error satisfies
+	// os.IsNotExist when path does not exist.
+	Stat(path string) (FileInfo, error)
+	// Open opens path for reading.
+	Open(path string) (io.ReadCloser, error)
+	// Create creates (or truncates) path for writing, creating any
+	// missing parent directories first.
+	Create(path string) (io.WriteCloser, error)
+	// MkdirAll creates path and any missing parents.
+	MkdirAll(path string) error
+	// ReadDir lists the immediate contents of path.
+	ReadDir(path string) ([]FileInfo, error)
+	// Join joins path elements using this filesystem's separator
+	// convention.
+	Join(elem ...string) string
+	// Base returns the last element of path.
+	Base(path string) string
+	// Remove deletes the file at path. Used to clean up partially
+	// written output after a failed transfer.
+	Remove(path string) error
+}
