@@ -11,11 +11,12 @@ import (
 
 // FileInfo is a minimal, platform/protocol independent stat result.
 type FileInfo struct {
-	Name    string
-	Size    int64
-	Mode    os.FileMode
-	ModTime time.Time
-	IsDir   bool
+	Name      string
+	Size      int64
+	Mode      os.FileMode
+	ModTime   time.Time
+	IsDir     bool
+	IsSymlink bool
 }
 
 // FS is implemented by both the local filesystem and a remote SFTP
@@ -24,11 +25,13 @@ type FS interface {
 	// Stat returns file info for path. The returned error satisfies
 	// os.IsNotExist when path does not exist.
 	Stat(path string) (FileInfo, error)
+	// Lstat returns file info without following a final symlink.
+	Lstat(path string) (FileInfo, error)
 	// Open opens path for reading.
 	Open(path string) (io.ReadCloser, error)
-	// Create creates (or truncates) path for writing, creating any
-	// missing parent directories first.
-	Create(path string) (io.WriteCloser, error)
+	// CreateTemp creates an exclusive temporary file in dir, creating any
+	// missing parent directories first. It returns the file and its path.
+	CreateTemp(dir string) (io.WriteCloser, string, error)
 	// MkdirAll creates path and any missing parents.
 	MkdirAll(path string) error
 	// ReadDir lists the immediate contents of path.
@@ -46,4 +49,6 @@ type FS interface {
 	// Rename renames (moves) oldPath to newPath. Used to restore a
 	// file's original name after decrypting a name-obfuscated file.
 	Rename(oldPath, newPath string) error
+	// Chmod changes the permissions of a file created by this transfer.
+	Chmod(path string, mode os.FileMode) error
 }

@@ -16,8 +16,11 @@ import (
 	"github.com/nealk/ers/internal/promptutil"
 )
 
+var findAgentSigners = agentSigners
+
 func buildAuthMethods(cfg *ssh_config.Config, host, user string, opts Options) []ssh.AuthMethod {
 	var methods []ssh.AuthMethod
+	var publicKeySigners []ssh.Signer
 
 	// Respect "IdentitiesOnly yes": skip the agent so a key it happens
 	// to hold for some other host can't shadow or exhaust auth
@@ -28,28 +31,29 @@ func buildAuthMethods(cfg *ssh_config.Config, host, user string, opts Options) [
 	}
 
 	if !identitiesOnly {
-		if signers := agentSigners(); len(signers) > 0 {
+		if signers := findAgentSigners(); len(signers) > 0 {
 			if opts.Verbose {
 				fmt.Fprintf(opts.Out, "debug: offering %d key(s) from ssh-agent\n", len(signers))
-				for i, s := range signers {
-					signers[i] = &loggingSigner{Signer: s, out: opts.Out}
-				}
 			}
-			methods = append(methods, ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
-				return signers, nil
-			}))
+			publicKeySigners = append(publicKeySigners, signers...)
 		} else if opts.Verbose {
 			fmt.Fprintln(opts.Out, "debug: no usable ssh-agent identities found")
 		}
 	}
 
 	if signers := identityFileSigners(cfg, host, opts); len(signers) > 0 {
+		publicKeySigners = append(publicKeySigners, signers...)
+	}
+
+	if len(publicKeySigners) > 0 {
 		if opts.Verbose {
-			for i, s := range signers {
-				signers[i] = &loggingSigner{Signer: s, out: opts.Out}
+			for i, signer := range publicKeySigners {
+				publicKeySigners[i] = &loggingSigner{Signer: signer, out: opts.Out}
 			}
 		}
-		methods = append(methods, ssh.PublicKeys(signers...))
+		methods = append(methods, ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+			return publicKeySigners, nil
+		}))
 	}
 
 	if opts.Password != "" {
@@ -145,6 +149,12 @@ func identityFileSigners(cfg *ssh_config.Config, host string, opts Options) []ss
 			continue
 		}
 		seen[p] = true
+		if !privateKeyPermissionsSafe(p) {
+			if opts.Verbose {
+				fmt.Fprintf(opts.Out, "debug: skipping identity file %s: permissions are too open\n", p)
+			}
+			continue
+		}
 
 		data, err := os.ReadFile(p)
 		if err != nil {
@@ -182,6 +192,14 @@ func identityFileSigners(cfg *ssh_config.Config, host string, opts Options) []ss
 		}
 	}
 	return signers
+}
+
+func privateKeyPermissionsSafe(path string) bool {
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o077 == 0
 }
 
 // loggingSigner wraps an ssh.Signer to print a debug line whenever the
