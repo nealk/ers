@@ -1,0 +1,99 @@
+package cipher
+
+import (
+	"bytes"
+	"testing"
+)
+
+func TestEncryptDecryptRoundTrip(t *testing.T) {
+	sizes := []int{0, 1, 100, ChunkSize - 1, ChunkSize, ChunkSize + 1, ChunkSize*2 + 12345}
+	suites := []Suite{AES128GCM, AES256GCM, ChaCha20Poly1305}
+
+	for _, suite := range suites {
+		for _, size := range sizes {
+			plaintext := make([]byte, size)
+			for i := range plaintext {
+				plaintext[i] = byte(i)
+			}
+
+			var encrypted bytes.Buffer
+			if err := Encrypt(&encrypted, bytes.NewReader(plaintext), suite, []byte("correct horse battery staple")); err != nil {
+				t.Fatalf("suite=%v size=%d: Encrypt: %v", suite, size, err)
+			}
+
+			var decrypted bytes.Buffer
+			if err := Decrypt(&decrypted, bytes.NewReader(encrypted.Bytes()), []byte("correct horse battery staple")); err != nil {
+				t.Fatalf("suite=%v size=%d: Decrypt: %v", suite, size, err)
+			}
+
+			if !bytes.Equal(decrypted.Bytes(), plaintext) {
+				t.Fatalf("suite=%v size=%d: roundtrip mismatch", suite, size)
+			}
+		}
+	}
+}
+
+func TestDecryptWrongPassword(t *testing.T) {
+	var encrypted bytes.Buffer
+	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("right")); err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+
+	var out bytes.Buffer
+	err := Decrypt(&out, bytes.NewReader(encrypted.Bytes()), []byte("wrong"))
+	if err == nil {
+		t.Fatal("expected error decrypting with wrong password, got nil")
+	}
+}
+
+func TestDecryptTruncationDetected(t *testing.T) {
+	plaintext := make([]byte, ChunkSize+1000) // forces 2 chunks
+	var encrypted bytes.Buffer
+	if err := Encrypt(&encrypted, bytes.NewReader(plaintext), AES256GCM, []byte("pw")); err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+
+	// Truncate to drop the final chunk.
+	truncated := encrypted.Bytes()[:HeaderSize+4+ChunkSize+16]
+
+	var out bytes.Buffer
+	err := Decrypt(&out, bytes.NewReader(truncated), []byte("pw"))
+	if err == nil {
+		t.Fatal("expected truncation to be detected, got nil error")
+	}
+}
+
+func TestDecryptAppendedGarbageDetected(t *testing.T) {
+	var encrypted bytes.Buffer
+	if err := Encrypt(&encrypted, bytes.NewReader([]byte("hello world")), AES256GCM, []byte("pw")); err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	tampered := append(encrypted.Bytes(), 0, 0, 0, 4, 1, 2, 3, 4)
+
+	var out bytes.Buffer
+	err := Decrypt(&out, bytes.NewReader(tampered), []byte("pw"))
+	if err == nil {
+		t.Fatal("expected appended garbage to be detected, got nil error")
+	}
+}
+
+func TestParseSuite(t *testing.T) {
+	cases := map[string]Suite{
+		"aes128":   AES128GCM,
+		"aes256":   AES256GCM,
+		"chacha20": ChaCha20Poly1305,
+	}
+	for name, want := range cases {
+		got, err := ParseSuite(name)
+		if err != nil {
+			t.Fatalf("ParseSuite(%q): %v", name, err)
+		}
+		if got != want {
+			t.Fatalf("ParseSuite(%q) = %v, want %v", name, got, want)
+		}
+	}
+
+	if _, err := ParseSuite("des"); err == nil {
+		t.Fatal("expected error for unsupported cipher name")
+	}
+}
