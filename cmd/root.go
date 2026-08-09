@@ -39,9 +39,10 @@ Examples:
   ers /path/to/file.txt user@server:/path/to/destination --encrypt --cypher aes128
   ers user@server:/path/to/file.txt /path/to/destination --decrypt --cypher aes128
   ers -r user@server:/path/to/source/ /path/to/destination --decrypt --cypher aes128`,
-		Args:         cobra.ExactArgs(2),
-		SilenceUsage: true,
-		RunE:         runCopy,
+		Args:          cobra.ExactArgs(2),
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE:          runCopy,
 	}
 
 	root.Flags().BoolVarP(&flagRecursive, "recursive", "r", false, "recursively copy directories")
@@ -128,10 +129,11 @@ func openEndpoint(spec pathspec.Spec) (transfer.Endpoint, func(), error) {
 	}
 
 	sshClient, err := sshclient.Connect(sshclient.Options{
-		User: spec.User,
-		Host: spec.Host,
-		Out:  os.Stdout,
-		In:   os.Stdin,
+		User:    spec.User,
+		Host:    spec.Host,
+		Out:     os.Stdout,
+		In:      os.Stdin,
+		Verbose: flagVerbose,
 	})
 	if err != nil {
 		return transfer.Endpoint{}, nil, err
