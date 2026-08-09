@@ -87,19 +87,20 @@ func runCopy(c *cobra.Command, args []string) error {
 	var password []byte
 	switch {
 	case flagEncrypt:
-		pw, err := promptutil.ReadNewPasswordWithConfirmation(os.Stdout, int(os.Stdin.Fd()),
+		pw, err := promptutil.ReadNewPasswordWithConfirmationBytes(os.Stdout, int(os.Stdin.Fd()),
 			"Enter encryption password: ", "Confirm encryption password: ", 3)
 		if err != nil {
 			return err
 		}
-		password = []byte(pw)
+		password = pw
 	case flagDecrypt:
-		pw, err := promptutil.ReadPassword(os.Stdout, int(os.Stdin.Fd()), "Enter decryption password: ")
+		pw, err := promptutil.ReadPasswordBytes(os.Stdout, int(os.Stdin.Fd()), "Enter decryption password: ")
 		if err != nil {
 			return err
 		}
-		password = []byte(pw)
+		password = pw
 	}
+	defer clear(password)
 
 	src, closeSrc, err := openEndpoint(srcSpec)
 	if err != nil {

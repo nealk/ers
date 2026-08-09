@@ -2,6 +2,9 @@ package cipher
 
 import (
 	"bytes"
+	"encoding/binary"
+	"io"
+	"strings"
 	"testing"
 )
 
@@ -121,6 +124,38 @@ func TestDecryptEmbeddedNameWrongPasswordFails(t *testing.T) {
 	var out bytes.Buffer
 	if _, err := Decrypt(&out, bytes.NewReader(encrypted.Bytes()), []byte("wrong")); err == nil {
 		t.Fatal("expected error decrypting embedded name with wrong password, got nil")
+	}
+}
+
+func TestDecryptRejectsExcessiveScryptCostBeforeKDF(t *testing.T) {
+	var encrypted bytes.Buffer
+	if err := Encrypt(&encrypted, bytes.NewReader([]byte("payload")), AES256GCM, []byte("pw"), ""); err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+
+	tampered := append([]byte(nil), encrypted.Bytes()...)
+	paramsOffset := len(Magic) + 1 + 1 + SaltSize
+	tampered[paramsOffset] = maxScryptLogN
+	tampered[paramsOffset+1] = maxScryptR
+
+	_, err := Decrypt(io.Discard, bytes.NewReader(tampered), []byte("pw"))
+	if err == nil || !strings.Contains(err.Error(), "too much memory") {
+		t.Fatalf("Decrypt error = %v, want excessive-memory rejection", err)
+	}
+}
+
+func TestDecryptRejectsOversizedChunkBeforeAllocation(t *testing.T) {
+	var encrypted bytes.Buffer
+	if err := Encrypt(&encrypted, bytes.NewReader([]byte("payload")), AES256GCM, []byte("pw"), ""); err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+
+	tampered := append([]byte(nil), encrypted.Bytes()...)
+	binary.BigEndian.PutUint32(tampered[HeaderSize:], ^uint32(0))
+
+	_, err := Decrypt(io.Discard, bytes.NewReader(tampered), []byte("pw"))
+	if err == nil || !strings.Contains(err.Error(), "invalid encrypted chunk length") {
+		t.Fatalf("Decrypt error = %v, want invalid-chunk rejection", err)
 	}
 }
 

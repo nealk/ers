@@ -106,9 +106,9 @@ ers -r user@server:/path/to/destination /path/to/restored --decrypt
 
 ## Known limitations
 
-- Whole files are transferred (skipping files that already match by
-  size and modification time when not encrypting/decrypting); this is
-  not rsync's block-level delta algorithm.
+- Whole files are transferred; this is not rsync's block-level delta
+  algorithm. ers deliberately does not trust remote size or timestamp
+  metadata to decide that a transfer can be skipped.
 - `-r` never deletes files at the destination that were removed from
   the source.
 - Remote-to-remote copies are not supported; one side must be local.

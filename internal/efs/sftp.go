@@ -1,7 +1,10 @@
 package efs
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"io"
+	"os"
 	"path"
 
 	"github.com/pkg/sftp"
@@ -23,11 +26,27 @@ func (s SFTP) Stat(p string) (FileInfo, error) {
 		return FileInfo{}, err
 	}
 	return FileInfo{
-		Name:    fi.Name(),
-		Size:    fi.Size(),
-		Mode:    fi.Mode(),
-		ModTime: fi.ModTime(),
-		IsDir:   fi.IsDir(),
+		Name:      fi.Name(),
+		Size:      fi.Size(),
+		Mode:      fi.Mode(),
+		ModTime:   fi.ModTime(),
+		IsDir:     fi.IsDir(),
+		IsSymlink: fi.Mode()&os.ModeSymlink != 0,
+	}, nil
+}
+
+func (s SFTP) Lstat(p string) (FileInfo, error) {
+	fi, err := s.client.Lstat(p)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	return FileInfo{
+		Name:      fi.Name(),
+		Size:      fi.Size(),
+		Mode:      fi.Mode(),
+		ModTime:   fi.ModTime(),
+		IsDir:     fi.IsDir(),
+		IsSymlink: fi.Mode()&os.ModeSymlink != 0,
 	}, nil
 }
 
@@ -35,20 +54,43 @@ func (s SFTP) Open(p string) (io.ReadCloser, error) {
 	return s.client.Open(p)
 }
 
-func (s SFTP) Create(p string) (io.WriteCloser, error) {
-	if dir := path.Dir(p); dir != "." && dir != "/" {
+func (s SFTP) CreateTemp(dir string) (io.WriteCloser, string, error) {
+	if dir != "." && dir != "/" {
+		if info, err := s.Lstat(dir); err == nil && info.IsSymlink {
+			return nil, "", os.ErrPermission
+		}
 		if err := s.client.MkdirAll(dir); err != nil {
-			return nil, err
+			return nil, "", err
+		}
+		if info, err := s.Lstat(dir); err != nil {
+			return nil, "", err
+		} else if info.IsSymlink {
+			return nil, "", os.ErrPermission
 		}
 	}
-	f, err := s.client.Create(p)
-	if err != nil {
-		return nil, err
+	var lastErr error
+	for range 10 {
+		name, err := randomTempName()
+		if err != nil {
+			return nil, "", err
+		}
+		p := path.Join(dir, name)
+		f, err := s.client.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+		if err == nil {
+			return f, p, nil
+		}
+		lastErr = err
+		if !os.IsExist(err) {
+			return nil, "", err
+		}
 	}
-	return f, nil
+	return nil, "", lastErr
 }
 
 func (s SFTP) MkdirAll(p string) error {
+	if info, err := s.Lstat(p); err == nil && info.IsSymlink {
+		return os.ErrPermission
+	}
 	return s.client.MkdirAll(p)
 }
 
@@ -60,11 +102,12 @@ func (s SFTP) ReadDir(p string) ([]FileInfo, error) {
 	out := make([]FileInfo, 0, len(entries))
 	for _, fi := range entries {
 		out = append(out, FileInfo{
-			Name:    fi.Name(),
-			Size:    fi.Size(),
-			Mode:    fi.Mode(),
-			ModTime: fi.ModTime(),
-			IsDir:   fi.IsDir(),
+			Name:      fi.Name(),
+			Size:      fi.Size(),
+			Mode:      fi.Mode(),
+			ModTime:   fi.ModTime(),
+			IsDir:     fi.IsDir(),
+			IsSymlink: fi.Mode()&os.ModeSymlink != 0,
 		})
 	}
 	return out, nil
@@ -88,4 +131,16 @@ func (s SFTP) Remove(p string) error {
 
 func (s SFTP) Rename(oldPath, newPath string) error {
 	return s.client.Rename(oldPath, newPath)
+}
+
+func (s SFTP) Chmod(p string, mode os.FileMode) error {
+	return s.client.Chmod(p, mode)
+}
+
+func randomTempName() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return ".ers-" + hex.EncodeToString(b), nil
 }

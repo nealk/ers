@@ -41,6 +41,7 @@ func Encrypt(w io.Writer, r io.Reader, suite Suite, password []byte, name string
 	if err != nil {
 		return fmt.Errorf("derive key: %w", err)
 	}
+	defer clear(key)
 	aead, err := suite.newAEAD(key)
 	if err != nil {
 		return fmt.Errorf("init cipher: %w", err)
@@ -136,6 +137,7 @@ func Decrypt(w io.Writer, r io.Reader, password []byte) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("derive key: %w", err)
 	}
+	defer clear(key)
 	aead, err := suite.newAEAD(key)
 	if err != nil {
 		return "", fmt.Errorf("init cipher: %w", err)
@@ -170,9 +172,9 @@ func decryptChunks(w io.Writer, r io.Reader, aead cipher.AEAD) error {
 	if _, err := io.ReadFull(r, lenBuf); err != nil {
 		return fmt.Errorf("read chunk length: %w", err)
 	}
-	curCipher := make([]byte, binary.BigEndian.Uint32(lenBuf))
-	if _, err := io.ReadFull(r, curCipher); err != nil {
-		return fmt.Errorf("read chunk: %w", err)
+	curCipher, err := readCipherChunk(r, binary.BigEndian.Uint32(lenBuf), aead.Overhead())
+	if err != nil {
+		return err
 	}
 
 	var counter uint64
@@ -203,9 +205,20 @@ func decryptChunks(w io.Writer, r io.Reader, aead cipher.AEAD) error {
 		}
 		counter++
 
-		curCipher = make([]byte, binary.BigEndian.Uint32(nextLenBuf))
-		if _, err := io.ReadFull(r, curCipher); err != nil {
-			return fmt.Errorf("read chunk: %w", err)
+		curCipher, err = readCipherChunk(r, binary.BigEndian.Uint32(nextLenBuf), aead.Overhead())
+		if err != nil {
+			return err
 		}
 	}
+}
+
+func readCipherChunk(r io.Reader, length uint32, overhead int) ([]byte, error) {
+	if length < uint32(overhead) || length > uint32(ChunkSize+overhead) {
+		return nil, fmt.Errorf("invalid encrypted chunk length %d", length)
+	}
+	ciphertext := make([]byte, int(length))
+	if _, err := io.ReadFull(r, ciphertext); err != nil {
+		return nil, fmt.Errorf("read chunk: %w", err)
+	}
+	return ciphertext, nil
 }

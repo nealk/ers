@@ -62,8 +62,9 @@ const (
 	HeaderSize   = len(Magic) + 1 + 1 + SaltSize + 3
 	// ChunkSize is the plaintext size of each encrypted chunk.
 	ChunkSize = 1 << 20 // 1 MiB
-	// MaxNameLen is the largest original file name ers will embed.
-	MaxNameLen = 1<<16 - 1
+	// MaxNameLen is the largest original file name ers will embed. The
+	// embedded-name length field includes the 16-byte AEAD authentication tag.
+	MaxNameLen = 1<<16 - 1 - 16
 )
 
 // scrypt cost parameters. N is stored as log2(N) in the file header so
@@ -72,6 +73,14 @@ const (
 	scryptLogN = 15 // N = 32768
 	scryptR    = 8
 	scryptP    = 1
+
+	// Bounds for parameters read from an untrusted container header. These
+	// allow stronger future settings without permitting a hostile file to
+	// force impractical memory or CPU use before authentication succeeds.
+	maxScryptLogN   = 20
+	maxScryptR      = 32
+	maxScryptP      = 16
+	maxScryptMemory = 128 << 20
 )
 
 // ParseSuite maps a --cypher flag value to a Suite.
@@ -131,6 +140,16 @@ func (s Suite) newAEAD(key []byte) (cipher.AEAD, error) {
 
 // deriveKey derives an AEAD key from password and salt using scrypt.
 func deriveKey(suite Suite, password []byte, salt []byte, logN, r, p int) ([]byte, error) {
+	if suite.keySize() == 0 {
+		return nil, fmt.Errorf("unsupported cipher suite %d", suite)
+	}
+	if logN < 1 || logN > maxScryptLogN || r < 1 || r > maxScryptR || p < 1 || p > maxScryptP {
+		return nil, fmt.Errorf("unsupported scrypt parameters")
+	}
+	memory := uint64(128) * uint64(1<<uint(logN)) * uint64(r)
+	if memory > maxScryptMemory {
+		return nil, fmt.Errorf("scrypt parameters require too much memory")
+	}
 	n := 1 << uint(logN)
 	return scrypt.Key(password, salt, n, r, p, suite.keySize())
 }

@@ -163,8 +163,11 @@ func hostKeyCallback(out io.Writer, in *os.File) (ssh.HostKeyCallback, error) {
 		return nil, err
 	}
 	knownHostsPath := filepath.Join(sshDir, "known_hosts")
-	if _, err := os.OpenFile(knownHostsPath, os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
-		// ensure file exists; ignore close error, file untouched otherwise
+	if f, err := os.OpenFile(knownHostsPath, os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+		// Ensure the file exists. It is otherwise untouched.
+		if err := f.Close(); err != nil {
+			return nil, err
+		}
 	}
 
 	base, err := knownhosts.New(knownHostsPath)
