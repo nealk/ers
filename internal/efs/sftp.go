@@ -1,8 +1,7 @@
 package efs
 
 import (
-	"crypto/rand"
-	"encoding/hex"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -57,6 +56,16 @@ func (s SFTP) Open(p string) (io.ReadCloser, error) {
 // CreateTemp creates a cryptographically random, exclusive temporary file in
 // dir. It checks dir before and after creation, rejecting it if the final
 // directory path is a symlink when preparing transfer output.
+//
+// The file's mode is restricted as soon as it exists rather than after the
+// transfer finishes. SFTP's OPEN carries no mode here (pkg/sftp sends no
+// ATTRS), so the server creates the file with its own default, typically
+// 0666 masked by the remote umask. Waiting until the data was written would
+// leave the file readable by every other account on the remote host for the
+// whole duration of the upload. A SETSTAT immediately after OPEN narrows
+// that to a single round trip; it cannot be closed entirely without a
+// protocol-level create-with-mode, so a co-tenant who opens the file inside
+// that window still keeps a usable descriptor.
 func (s SFTP) CreateTemp(dir string) (io.WriteCloser, string, error) {
 	if dir != "." && dir != "/" {
 		if info, err := s.Lstat(dir); err == nil && info.IsSymlink {
@@ -80,6 +89,11 @@ func (s SFTP) CreateTemp(dir string) (io.WriteCloser, string, error) {
 		p := path.Join(dir, name)
 		f, err := s.client.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 		if err == nil {
+			if cerr := s.client.Chmod(p, 0o600); cerr != nil {
+				f.Close()
+				_ = s.client.Remove(p)
+				return nil, "", fmt.Errorf("restrict permissions on %q: %w", p, cerr)
+			}
 			return f, p, nil
 		}
 		lastErr = err
@@ -147,10 +161,12 @@ func (s SFTP) Chmod(p string, mode os.FileMode) error {
 	return s.client.Chmod(p, mode)
 }
 
-func randomTempName() (string, error) {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return ".ers-" + hex.EncodeToString(b), nil
+// Confine reports that SFTP cannot enforce destination confinement and
+// returns itself unchanged. SFTP has no equivalent of os.Root: every
+// operation is a fresh path lookup performed by the remote server, so
+// there is no handle to anchor against and no way to make a check and the
+// operation it guards atomic. Remote destinations therefore rely on the
+// per-path symlink checks above.
+func (s SFTP) Confine(string) (FS, func(), error) {
+	return s, func() {}, nil
 }

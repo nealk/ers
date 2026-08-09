@@ -4,6 +4,8 @@
 package efs
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"io"
 	"os"
 	"time"
@@ -51,4 +53,21 @@ type FS interface {
 	Rename(oldPath, newPath string) error
 	// Chmod changes the permissions of a file created by this transfer.
 	Chmod(path string, mode os.FileMode) error
+	// Confine returns an FS whose operations cannot escape dir, together
+	// with a release function to call once the transfer is finished. The
+	// transfer engine confines the destination so that a symlink appearing
+	// inside the tree mid-copy cannot redirect a write outside it.
+	// Implementations that cannot enforce this return themselves unchanged.
+	Confine(dir string) (FS, func(), error)
+}
+
+// randomTempName returns an unpredictable name for an in-progress transfer
+// output. Output is written under this name and renamed into place only
+// once it is complete.
+func randomTempName() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return ".ers-" + hex.EncodeToString(b), nil
 }

@@ -184,8 +184,24 @@ func hostKeyCallback(out io.Writer, in *os.File) (ssh.HostKeyCallback, error) {
 		if err == nil {
 			return nil
 		}
+
+		// Prompting is reserved for exactly one case: a host that is not in
+		// known_hosts at all. Every other outcome is a refusal. Selecting
+		// the failures instead would be fail-open, because knownhosts
+		// reports several distinct error types and any it added later would
+		// silently land in the prompt.
+		var revokedErr *knownhosts.RevokedError
+		if errors.As(err, &revokedErr) {
+			return fmt.Errorf("host key for %s is marked @revoked in %s! Refusing to connect", hostname, knownHostsPath)
+		}
 		var keyErr *knownhosts.KeyError
-		if errors.As(err, &keyErr) && len(keyErr.Want) > 0 {
+		if !errors.As(err, &keyErr) {
+			// Malformed known_hosts, an unreadable file, an unparseable
+			// address: no verification actually happened, so do not offer to
+			// trust the key.
+			return fmt.Errorf("host key verification failed for %s: %w", hostname, err)
+		}
+		if len(keyErr.Want) > 0 {
 			// Known host, but the key changed: this could be a MITM
 			// attack. Refuse the connection like OpenSSH does.
 			return fmt.Errorf("REMOTE HOST IDENTIFICATION HAS CHANGED for %s! Refusing to connect (possible man-in-the-middle attack). Remove the stale entry from %s if this change is expected", hostname, knownHostsPath)

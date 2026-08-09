@@ -36,6 +36,10 @@ type Options struct {
 	Compress bool
 	Suite    cipher.Suite
 	Password []byte
+	// AllowLegacy permits decrypting ERS1 containers, which predate the
+	// key commitment that stops a container from decrypting to different
+	// plaintexts under different passwords.
+	AllowLegacy bool
 
 	// EncryptNames, when used with Encrypt, stores each file under a
 	// random name at the destination and embeds the original base
@@ -73,7 +77,18 @@ func Run(src, dst Endpoint, opts Options) error {
 		if !opts.Recursive {
 			return fmt.Errorf("%q is a directory; use -r to copy directories", src.Path)
 		}
-		return copyDir(src, dst, opts)
+		if dstInfo, err := dst.FS.Lstat(dst.Path); err == nil && dstInfo.IsSymlink {
+			return fmt.Errorf("destination %q is a symlink; refusing to follow symlinks", dst.Path)
+		}
+		// Anchor the destination before walking. Everything the copy creates
+		// below this point is confined to the tree the user named, so a
+		// symlink appearing inside it mid-copy cannot redirect a write out.
+		dstFS, release, err := dst.FS.Confine(dst.Path)
+		if err != nil {
+			return fmt.Errorf("prepare destination %q: %w", dst.Path, err)
+		}
+		defer release()
+		return copyDir(src, Endpoint{FS: dstFS, Path: dst.Path}, opts)
 	}
 
 	dstPath := dst.Path
@@ -82,17 +97,21 @@ func Run(src, dst Endpoint, opts Options) error {
 	} else if err == nil && dstInfo.IsDir {
 		dstPath = dst.FS.Join(dst.Path, src.FS.Base(src.Path))
 	}
-	return copyFile(src.FS, src.Path, dst.FS, dstPath, opts)
+	dstFS, release, err := dst.FS.Confine(dst.FS.Dir(dstPath))
+	if err != nil {
+		return fmt.Errorf("prepare destination %q: %w", dst.FS.Dir(dstPath), err)
+	}
+	defer release()
+	return copyFile(src.FS, src.Path, dstFS, dstPath, opts)
 }
 
 // copyDir recreates the source directory tree at dst and copies its files
 // through a bounded worker pool. Directory creation stays in the walker's
 // goroutine, while independent file copies may run concurrently. A walk or
 // worker error stops new work and is returned after every worker exits.
+// Run has already rejected a symlinked destination root and confined dst
+// to it, so dst.Path is known good here.
 func copyDir(src, dst Endpoint, opts Options) error {
-	if dstInfo, err := dst.FS.Lstat(dst.Path); err == nil && dstInfo.IsSymlink {
-		return fmt.Errorf("destination %q is a symlink; refusing to follow symlinks", dst.Path)
-	}
 	if err := dst.FS.MkdirAll(dst.Path); err != nil {
 		return fmt.Errorf("create destination directory %q: %w", dst.Path, err)
 	}
@@ -341,7 +360,7 @@ func transferContents(dst io.Writer, src io.Reader, opts Options, embedName stri
 	case opts.Encrypt:
 		return "", cipher.Encrypt(dst, src, opts.Suite, opts.Password, embedName, opts.Compress)
 	case opts.Decrypt:
-		return cipher.Decrypt(dst, src, opts.Password)
+		return cipher.Decrypt(dst, src, opts.Password, cipher.DecryptOptions{AllowLegacy: opts.AllowLegacy})
 	default:
 		_, err := io.Copy(dst, src)
 		return "", err

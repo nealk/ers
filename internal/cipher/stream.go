@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/cipher"
+	"crypto/subtle"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -34,20 +35,24 @@ func Encrypt(w io.Writer, r io.Reader, suite Suite, password []byte, name string
 		version |= versionCompressed
 	}
 
+	// Derive before writing: the commitment is part of the header, and the
+	// version/flags and suite bytes are inputs to the derivation.
+	key, commitment, err := deriveKeys(suite, version, password, salt, scryptLogN, scryptR, scryptP)
+	if err != nil {
+		return fmt.Errorf("derive key: %w", err)
+	}
+	defer clear(key)
+
 	header := make([]byte, 0, HeaderSize)
 	header = append(header, Magic...)
 	header = append(header, version, byte(suite))
 	header = append(header, salt...)
 	header = append(header, scryptLogN, scryptR, scryptP)
+	header = append(header, commitment...)
 	if _, err := w.Write(header); err != nil {
 		return fmt.Errorf("write header: %w", err)
 	}
 
-	key, err := deriveKey(suite, password, salt, scryptLogN, scryptR, scryptP)
-	if err != nil {
-		return fmt.Errorf("derive key: %w", err)
-	}
-	defer clear(key)
 	aead, err := suite.newAEAD(key)
 	if err != nil {
 		return fmt.Errorf("init cipher: %w", err)
@@ -155,36 +160,82 @@ func sealChunk(w io.Writer, aead cipher.AEAD, counter uint64, plaintext []byte, 
 	return nil
 }
 
+// DecryptOptions controls how a container is read.
+type DecryptOptions struct {
+	// AllowLegacy permits reading ERS1 containers written by earlier
+	// versions of ers. Those predate key commitment, so a hostile container
+	// could otherwise opt out of the commitment check simply by claiming to
+	// be ERS1; reading them is therefore opt-in rather than automatic.
+	AllowLegacy bool
+}
+
 // Decrypt reads an ers container from r, decrypts it using a key derived
 // from password, and writes the recovered plaintext to w. It returns
 // the original file name if one was embedded by Encrypt (i.e. the
 // container was written with a non-empty name), or "" otherwise.
-func Decrypt(w io.Writer, r io.Reader, password []byte) (string, error) {
-	header := make([]byte, HeaderSize)
+func Decrypt(w io.Writer, r io.Reader, password []byte, opts DecryptOptions) (string, error) {
+	magic := make([]byte, len(Magic))
+	if _, err := io.ReadFull(r, magic); err != nil {
+		return "", fmt.Errorf("read header: %w", err)
+	}
+	switch {
+	case bytes.Equal(magic, []byte(Magic)):
+		return decryptV2(w, r, password)
+	case bytes.Equal(magic, []byte(LegacyMagic)):
+		if !opts.AllowLegacy {
+			return "", ErrLegacyFormat
+		}
+		return decryptLegacy(w, r, password)
+	default:
+		return "", fmt.Errorf("not an ers-encrypted file (bad magic)")
+	}
+}
+
+// decryptV2 reads the remainder of an ERS2 header (the magic has already
+// been consumed), verifies the key commitment, and decrypts the body.
+func decryptV2(w io.Writer, r io.Reader, password []byte) (string, error) {
+	header := make([]byte, HeaderSize-len(Magic))
 	if _, err := io.ReadFull(r, header); err != nil {
 		return "", fmt.Errorf("read header: %w", err)
 	}
-	if !bytes.Equal(header[:len(Magic)], []byte(Magic)) {
-		return "", fmt.Errorf("not an ers-encrypted file (bad magic)")
+	versionAndFlags, version, suite, salt, logN, r8, p, err := parseHeaderFields(header)
+	if err != nil {
+		return "", err
 	}
-	off := len(Magic)
-	versionAndFlags := header[off]
-	off++
-	compressed := versionAndFlags&versionCompressed != 0
-	version := versionAndFlags &^ versionCompressed
-	if version != VersionPlain && version != VersionNamed {
-		return "", fmt.Errorf("unsupported ers container version %d", versionAndFlags)
-	}
-	suite := Suite(header[off])
-	off++
-	salt := header[off : off+SaltSize]
-	off += SaltSize
-	logN := int(header[off])
-	// r8 avoids shadowing the input reader named r.
-	r8 := int(header[off+1])
-	p := int(header[off+2])
+	wantCommitment := header[1+1+SaltSize+3:]
 
-	key, err := deriveKey(suite, password, salt, logN, r8, p)
+	key, commitment, err := deriveKeys(suite, versionAndFlags, password, salt, logN, r8, p)
+	if err != nil {
+		return "", fmt.Errorf("derive key: %w", err)
+	}
+	defer clear(key)
+	// Check the commitment before touching the body. This is what makes the
+	// container key-committing, and it also authenticates the whole header:
+	// every header field feeds the derivation, so any edit lands here.
+	if subtle.ConstantTimeCompare(commitment, wantCommitment) != 1 {
+		return "", errAuth
+	}
+
+	aead, err := suite.newAEAD(key)
+	if err != nil {
+		return "", fmt.Errorf("init cipher: %w", err)
+	}
+	return decryptBody(w, r, aead, version, versionAndFlags)
+}
+
+// decryptLegacy reads an ERS1 container (magic already consumed) using the
+// original, uncommitted derivation.
+func decryptLegacy(w io.Writer, r io.Reader, password []byte) (string, error) {
+	header := make([]byte, legacyHeaderSize-len(LegacyMagic))
+	if _, err := io.ReadFull(r, header); err != nil {
+		return "", fmt.Errorf("read header: %w", err)
+	}
+	versionAndFlags, version, suite, salt, logN, r8, p, err := parseHeaderFields(header)
+	if err != nil {
+		return "", err
+	}
+
+	key, err := deriveKeyLegacy(suite, password, salt, logN, r8, p)
 	if err != nil {
 		return "", fmt.Errorf("derive key: %w", err)
 	}
@@ -193,7 +244,28 @@ func Decrypt(w io.Writer, r io.Reader, password []byte) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("init cipher: %w", err)
 	}
+	return decryptBody(w, r, aead, version, versionAndFlags)
+}
 
+// parseHeaderFields decodes the header fields common to both container
+// versions from b, which starts just past the magic.
+func parseHeaderFields(b []byte) (versionAndFlags, version byte, suite Suite, salt []byte, logN, r, p int, err error) {
+	off := 0
+	versionAndFlags = b[off]
+	off++
+	version = versionAndFlags &^ versionCompressed
+	if version != VersionPlain && version != VersionNamed {
+		return 0, 0, 0, nil, 0, 0, 0, fmt.Errorf("unsupported ers container version %d", versionAndFlags)
+	}
+	suite = Suite(b[off])
+	off++
+	salt = b[off : off+SaltSize]
+	off += SaltSize
+	return versionAndFlags, version, suite, salt, int(b[off]), int(b[off+1]), int(b[off+2]), nil
+}
+
+// decryptBody reads the optional embedded-name block and the chunk stream.
+func decryptBody(w io.Writer, r io.Reader, aead cipher.AEAD, version, versionAndFlags byte) (string, error) {
 	var name string
 	if version == VersionNamed {
 		lenBuf := make([]byte, 2)
@@ -207,12 +279,12 @@ func Decrypt(w io.Writer, r io.Reader, password []byte) (string, error) {
 		nonce := nameBlobNonce()
 		namePlain, aerr := aead.Open(nil, nonce[:], nameCipher, nil)
 		if aerr != nil {
-			return "", fmt.Errorf("decryption failed (wrong password or corrupted/truncated data)")
+			return "", errAuth
 		}
 		name = string(namePlain)
 	}
 
-	if compressed {
+	if versionAndFlags&versionCompressed != 0 {
 		if err := decryptCompressedChunks(w, r, aead, []byte{versionAndFlags}); err != nil {
 			return "", err
 		}
@@ -291,7 +363,7 @@ func decryptChunksWithAAD(w io.Writer, r io.Reader, aead cipher.AEAD, aad []byte
 		nonce := chunkNonce(counter, isFinal)
 		plain, aerr := aead.Open(nil, nonce[:], curCipher, aad)
 		if aerr != nil {
-			return fmt.Errorf("decryption failed (wrong password or corrupted/truncated data)")
+			return errAuth
 		}
 		if _, err := w.Write(plain); err != nil {
 			return fmt.Errorf("write plaintext: %w", err)

@@ -3,7 +3,7 @@
 //
 // File format (all integers big-endian):
 //
-//	4 bytes  magic   "ERS1"
+//	4 bytes  magic   "ERS2"
 //	1 byte   version and flags (low 7 bits: 1 = plain, 2 = original
 //	                         filename embedded; high bit: gzip compressed)
 //	1 byte   suite id
@@ -11,6 +11,7 @@
 //	1 byte   scrypt log2(N)
 //	1 byte   scrypt r
 //	1 byte   scrypt p
+//	32 bytes key commitment
 //	...      if version == 2, an embedded-name block:
 //	           2 bytes  ciphertext length (including AEAD tag)
 //	           N bytes  ciphertext of the original file's base name,
@@ -29,12 +30,43 @@
 // ciphertext chunk to being the actual end of the stream, which
 // prevents truncation attacks (STREAM construction, as used by
 // age/saltpack/Tink).
+//
+// # Key derivation
+//
+// Keys are derived in two steps. scrypt turns the password and the
+// per-file random salt into a 32-byte master secret; HKDF-SHA256 then
+// expands that master secret into an AEAD key and a key commitment, with
+// the suite id and the version/flags byte bound into the HKDF info
+// string.
+//
+// The HKDF step exists for domain separation. scrypt, like PBKDF2,
+// returns short outputs that are prefixes of longer ones, so deriving the
+// AEAD key straight from scrypt would make the AES-128 key a prefix of
+// the AES-256 key and the ChaCha20-Poly1305 key byte-identical to the
+// AES-256 key. Binding the suite into the info string makes each suite's
+// key independent of the others.
+//
+// The commitment makes the container key-committing. AES-GCM and
+// ChaCha20-Poly1305 are not committing on their own: without a
+// commitment, whoever chooses the password can craft a single container
+// that decrypts successfully under two different passwords, producing two
+// different plaintexts (and, with an embedded name, two different file
+// names). Checking the commitment first rules that out.
+//
+// Deriving from the version/flags and suite bytes also makes the
+// otherwise-plaintext header self-authenticating: altering any header
+// field changes the salt, the scrypt cost, or the HKDF info, so key
+// derivation diverges and the commitment check fails before any AEAD tag
+// is verified.
 package cipher
 
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hkdf"
 	"crypto/rand"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -52,8 +84,14 @@ const (
 
 // Magic bytes and header layout constants.
 const (
-	Magic = "ERS1"
-	// VersionPlain is the original container format: no embedded name.
+	Magic = "ERS2"
+	// LegacyMagic identifies the original ERS1 container, which derived the
+	// AEAD key straight from scrypt and carried no key commitment. Such
+	// files are still readable, but only when the caller opts in: a
+	// container that could name its own format would otherwise be able to
+	// opt out of the commitment check simply by claiming to be ERS1.
+	LegacyMagic = "ERS1"
+	// VersionPlain is the container variant with no embedded name.
 	VersionPlain = 1
 	// VersionNamed additionally embeds the original file's base name,
 	// encrypted, immediately after the fixed header fields below.
@@ -64,7 +102,13 @@ const (
 	versionCompressed = 1 << 7
 	SaltSize          = 16
 	NonceSize         = 12
-	HeaderSize        = len(Magic) + 1 + 1 + SaltSize + 3
+	// CommitmentSize is the length of the key commitment stored in the
+	// header and recomputed on decrypt.
+	CommitmentSize = 32
+	HeaderSize     = len(Magic) + 1 + 1 + SaltSize + 3 + CommitmentSize
+	// legacyHeaderSize is the ERS1 header: the same fields minus the
+	// commitment.
+	legacyHeaderSize = len(LegacyMagic) + 1 + 1 + SaltSize + 3
 	// ChunkSize is the plaintext size of each encrypted chunk.
 	ChunkSize = 1 << 20 // 1 MiB
 	// MaxNameLen is the largest original file name ers will embed. The
@@ -79,14 +123,38 @@ const (
 	scryptR    = 8
 	scryptP    = 1
 
+	// masterKeySize is the length of the scrypt output that HKDF expands.
+	// It matches SHA-256's output length, as HKDF-Expand expects.
+	masterKeySize = 32
+
 	// Bounds for parameters read from an untrusted container header. These
 	// allow stronger future settings without permitting a hostile file to
-	// force impractical memory or CPU use before authentication succeeds.
-	maxScryptLogN   = 20
-	maxScryptR      = 32
-	maxScryptP      = 16
-	maxScryptMemory = 128 << 20
+	// force impractical memory or CPU use before the commitment is checked.
+	maxScryptLogN = 20
+	maxScryptR    = 32
+	maxScryptP    = 16
+
+	// The per-dimension limits above are not sufficient on their own:
+	// logN=20, r=1, p=16 satisfies all three yet costs roughly 95x the
+	// honest default in CPU and 4x in memory. maxScryptMemory and
+	// maxScryptWorkFactor bound the product instead, capping what a hostile
+	// container can demand at twice the memory and four times the CPU of a
+	// file ers writes itself, while still leaving headroom to raise the
+	// defaults in a future release.
+	maxScryptMemory     = 64 << 20
+	maxScryptWorkFactor = 4
+	// defaultScryptWork is the N*r*p product of the parameters ers writes.
+	defaultScryptWork = (1 << scryptLogN) * scryptR * scryptP
 )
+
+// errAuth is the single error reported for every authentication failure,
+// so that a wrong password, a corrupted file, and a forged commitment are
+// indistinguishable to a caller.
+var errAuth = errors.New("decryption failed (wrong password or corrupted/truncated data)")
+
+// ErrLegacyFormat is returned when a container uses the ERS1 format and
+// the caller has not opted in to reading it.
+var ErrLegacyFormat = errors.New("legacy ERS1 container format (no key commitment)")
 
 // ParseSuite maps a --cypher flag value to a Suite.
 func ParseSuite(name string) (Suite, error) {
@@ -143,20 +211,77 @@ func (s Suite) newAEAD(key []byte) (cipher.AEAD, error) {
 	}
 }
 
-// deriveKey derives an AEAD key from password and salt using scrypt.
-func deriveKey(suite Suite, password []byte, salt []byte, logN, r, p int) ([]byte, error) {
-	if suite.keySize() == 0 {
+// checkScryptParams validates cost parameters read from an untrusted
+// header, bounding both memory and total work before any of it is spent.
+func checkScryptParams(logN, r, p int) error {
+	if logN < 1 || logN > maxScryptLogN || r < 1 || r > maxScryptR || p < 1 || p > maxScryptP {
+		return errors.New("unsupported scrypt parameters")
+	}
+	n := uint64(1) << uint(logN)
+	if 128*n*uint64(r) > maxScryptMemory {
+		return errors.New("scrypt parameters require too much memory")
+	}
+	if n*uint64(r)*uint64(p) > maxScryptWorkFactor*defaultScryptWork {
+		return errors.New("scrypt parameters require too much work")
+	}
+	return nil
+}
+
+// deriveMaster runs scrypt to produce the per-file master secret that
+// deriveKeys expands.
+func deriveMaster(password, salt []byte, logN, r, p int) ([]byte, error) {
+	if err := checkScryptParams(logN, r, p); err != nil {
+		return nil, err
+	}
+	return scrypt.Key(password, salt, 1<<uint(logN), r, p, masterKeySize)
+}
+
+// deriveKeys expands the master secret into the AEAD key and the key
+// commitment for one container. The suite id and the version/flags byte
+// are bound into the HKDF info, so no two header variants ever share a
+// key and the two outputs are independent of each other.
+func deriveKeys(suite Suite, versionAndFlags byte, password, salt []byte, logN, r, p int) (key, commitment []byte, err error) {
+	keySize := suite.keySize()
+	if keySize == 0 {
+		return nil, nil, fmt.Errorf("unsupported cipher suite %d", suite)
+	}
+	master, err := deriveMaster(password, salt, logN, r, p)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer clear(master)
+
+	key, err = hkdf.Expand(sha256.New, master, kdfInfo("key", suite, versionAndFlags), keySize)
+	if err != nil {
+		return nil, nil, err
+	}
+	commitment, err = hkdf.Expand(sha256.New, master, kdfInfo("commit", suite, versionAndFlags), CommitmentSize)
+	if err != nil {
+		clear(key)
+		return nil, nil, err
+	}
+	return key, commitment, nil
+}
+
+// kdfInfo builds the HKDF info string that separates one derived value
+// from every other.
+func kdfInfo(purpose string, suite Suite, versionAndFlags byte) string {
+	return fmt.Sprintf("ers/v2 %s suite=%d flags=%d", purpose, byte(suite), versionAndFlags)
+}
+
+// deriveKeyLegacy reproduces the ERS1 derivation, taking the AEAD key
+// straight from scrypt with no domain separation and no commitment. It
+// exists solely so that containers written by earlier versions of ers
+// stay readable; new containers never use it.
+func deriveKeyLegacy(suite Suite, password, salt []byte, logN, r, p int) ([]byte, error) {
+	keySize := suite.keySize()
+	if keySize == 0 {
 		return nil, fmt.Errorf("unsupported cipher suite %d", suite)
 	}
-	if logN < 1 || logN > maxScryptLogN || r < 1 || r > maxScryptR || p < 1 || p > maxScryptP {
-		return nil, fmt.Errorf("unsupported scrypt parameters")
+	if err := checkScryptParams(logN, r, p); err != nil {
+		return nil, err
 	}
-	memory := uint64(128) * uint64(1<<uint(logN)) * uint64(r)
-	if memory > maxScryptMemory {
-		return nil, fmt.Errorf("scrypt parameters require too much memory")
-	}
-	n := 1 << uint(logN)
-	return scrypt.Key(password, salt, n, r, p, suite.keySize())
+	return scrypt.Key(password, salt, 1<<uint(logN), r, p, keySize)
 }
 
 func randomSalt() ([]byte, error) {
