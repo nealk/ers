@@ -5,6 +5,14 @@ details of `ers`. For build and usage, see the top-level [README](../README.md).
 
 ## Security notes
 
+> **In plain English:** your password is scrambled with a one-time random
+> "salt" into a secret key, which then locks (and unlocks) each file.
+> Files remember enough in their own header to be unlocked anywhere with
+> the password alone. The design quietly stops a long list of attacks:
+> a wrong password is caught instantly, a password swapped in partway
+> fails, a file that's been cut short or had bytes added is detected,
+> and the three encryption options each produce their own unrelated key.
+
 - Encryption uses AES-128-GCM, AES-256-GCM, or ChaCha20-Poly1305
   (authenticated encryption). scrypt turns your password and a random
   per-file salt into a master secret, and HKDF-SHA256 expands that into
@@ -68,6 +76,13 @@ details of `ers`. For build and usage, see the top-level [README](../README.md).
 
 ### Name-hiding archive metadata
 
+> **In plain English:** when hiding file names, ers puts a small
+> "key file" (`.ers-archive`) at the destination root on the first
+> upload. Re-uploading the same path maps to the same hidden name, so
+> updates replace files instead of piling up, while someone staring at
+> the destination still can't recover the real names without the
+> password. This key file is small and important — don't delete it.
+
 The first `--encrypt-names` write to an empty destination creates a 56-byte
 `.ers-archive` file at its root. It contains the magic `ERSA1`, a random
 16-byte archive salt, the three scrypt parameters, and a 32-byte key
@@ -90,6 +105,12 @@ if it is missing, ers refuses to add `--encrypt-names` files to a non-empty
 destination rather than creating a second namespace and possible duplicates.
 
 ## Container format
+
+> **In plain English:** an encrypted file is a self-contained box. Its
+> header holds everything — except the password — needed to open it
+> anywhere. That means a file can be moved, copied, or decrypted on any
+> machine, and a password you didn't mean to use is rejected before any
+> data is touched.
 
 Every encrypted file is self-contained: its header carries everything
 needed to turn your password back into the key, so a file can be
@@ -268,6 +289,13 @@ Re-encrypting an existing archive is a decrypt followed by an encrypt;
 there is no in-place upgrade.
 
 ## Known limitations
+
+> **In plain English:** ers moves whole files (not just the changed
+> parts), never deletes files at the destination, and copies one full
+> file at a time even with `--threads`. Remote transfers aren't quite as
+> locked-down as local ones, file metadata like timestamps isn't kept,
+> and security is only as good as your password. The rest of this section
+> lists these and other edge cases in detail.
 
 - Whole files are transferred; this is not rsync's block-level delta
   algorithm. ers deliberately does not trust remote size or timestamp
