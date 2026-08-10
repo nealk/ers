@@ -355,6 +355,20 @@ there is no in-place upgrade.
   password. Name-hiding archives created by older ers versions have no
   `.ers-archive` namespace and cannot be updated in place: decrypt them and
   re-upload them to a fresh destination to migrate.
+- An embedded original name is validated before it is used as an output path
+  component, but only on the shape of the string: it rejects empty, `.`/`..`,
+  traversal, slashes, backslashes, NUL, absolute, and volume-prefixed names. It
+  does not reject Windows-reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
+  `COM1`–`COM9`, `LPT1`–`LPT9`) or trailing dots/spaces, which Windows treats
+  specially. A crafted container decrypted on a Windows destination could
+  therefore target a device (a write to `NUL` succeeds and is discarded) or land
+  at a silently normalized name. It cannot escape the confinement root, but the
+  result may not be the ordinary file the sender intended.
+- On `--decrypt`, the recovered embedded name is installed with a rename that
+  replaces any existing file at that path. Two containers whose embedded names
+  collide in one destination directory silently overwrite each other rather than
+  erroring; the name-hiding opaque stored names cannot collide, but a hand-
+  crafted archive (or one missing its `.ers-archive` marker) can.
 - Encryption and decryption run one scrypt derivation per active file. The
   approximately 32 MiB default memory cost (up to the permitted 64 MiB when
   reading a container) is multiplied by `--threads`, whose value has no upper
@@ -371,6 +385,12 @@ there is no in-place upgrade.
   direct dialing means `ProxyJump` and `ProxyCommand` are not supported, and
   options such as alternate known-hosts files are not honored. An unreadable
   or malformed `~/.ssh/config` is silently ignored rather than reported.
+- When neither the address nor `~/.ssh/config` supplies a username, the default
+  is read from the `USER` environment variable via `os.Getenv` rather than from
+  the operating system's user database (`os/user`). The variable can be
+  overridden, which only affects the username offered to the remote server (the
+  server decides who is allowed), but it is a divergence from how `ssh` and
+  `os/user` derive the default identity.
 - Remote path parsing does not support bracketed IPv6 address literals. A
   one-character host or SSH-config alias such as `x:/path` is treated as a
   local Windows drive path on every platform. As with scp, an otherwise local
