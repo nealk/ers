@@ -65,7 +65,7 @@ func TestSymlinkSwappedInMidCopyCannotRedirectWrite(t *testing.T) {
 		done <- Run(
 			Endpoint{FS: fsys, Path: srcDir},
 			Endpoint{FS: efs.NewLocal(), Path: dstDir},
-			Options{Recursive: true, Out: &bytes.Buffer{}},
+			Config{Recursive: true, Out: &bytes.Buffer{}},
 		)
 	}()
 
@@ -137,7 +137,7 @@ func TestRecursiveCopyCannotEscapeDestinationViaSymlink(t *testing.T) {
 	err := Run(
 		Endpoint{FS: local, Path: srcDir},
 		Endpoint{FS: local, Path: dstDir},
-		Options{Recursive: true, Out: &bytes.Buffer{}},
+		Config{Recursive: true, Out: &bytes.Buffer{}},
 	)
 	t.Logf("Run err = %v", err)
 
@@ -170,7 +170,7 @@ func TestSingleFileCopyCannotEscapeDestinationViaSymlink(t *testing.T) {
 	err := Run(
 		Endpoint{FS: local, Path: src},
 		Endpoint{FS: local, Path: filepath.Join(dstDir, "out.txt")},
-		Options{Out: &bytes.Buffer{}},
+		Config{Out: &bytes.Buffer{}},
 	)
 	if err == nil {
 		t.Fatal("copy onto a destination symlink was accepted")
@@ -208,7 +208,7 @@ func TestConfinementAllowsUserNamedSymlinkedDestination(t *testing.T) {
 	if err := Run(
 		Endpoint{FS: local, Path: srcDir},
 		Endpoint{FS: local, Path: filepath.Join(linkedDst, "nested")},
-		Options{Recursive: true, Out: &bytes.Buffer{}},
+		Config{Recursive: true, Out: &bytes.Buffer{}},
 	); err != nil {
 		t.Fatalf("Run through a user-named symlinked destination: %v", err)
 	}
@@ -239,7 +239,7 @@ func TestConfinedOutputIsNotWorldReadable(t *testing.T) {
 	if err := Run(
 		Endpoint{FS: local, Path: srcDir},
 		Endpoint{FS: local, Path: dstDir},
-		Options{Recursive: true, Out: &bytes.Buffer{}},
+		Config{Recursive: true, Out: &bytes.Buffer{}},
 	); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
