@@ -513,10 +513,6 @@ func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath, archiveRelati
 
 	finalPath := dstPath
 
-	if opts.Verbose {
-		fmt.Fprintf(opts.Out, "%s -> %s\n", srcPath, finalPath)
-	}
-
 	src, err := srcFS.Open(srcPath)
 	if err != nil {
 		return fmt.Errorf("open %q: %w", srcPath, err)
@@ -572,6 +568,11 @@ func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath, archiveRelati
 	if err := dstFS.Rename(tempPath, finalPath); err != nil {
 		_ = dstFS.Remove(tempPath)
 		return fmt.Errorf("finalize output %q: %w", finalPath, err)
+	}
+	// Only report success now that the file is fully written and renamed
+	// into place; a failure above returns without printing this line.
+	if opts.Verbose {
+		fmt.Fprintf(opts.Out, "%s -> %s\n", srcPath, finalPath)
 	}
 	if recoveredName != "" && opts.Verbose {
 		fmt.Fprintf(opts.Out, "  restored name -> %s\n", finalPath)
