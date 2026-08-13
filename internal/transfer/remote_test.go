@@ -73,7 +73,7 @@ func TestRunRemoteUploadAndDownload(t *testing.T) {
 	remoteDst, cleanup := remoteEndpoint(t, srv, remotePath)
 	defer cleanup()
 
-	if err := Run(Endpoint{FS: local, Path: srcPath}, remoteDst, Options{}); err != nil {
+	if err := Run(Endpoint{FS: local, Path: srcPath}, remoteDst, Config{}); err != nil {
 		t.Fatalf("upload Run: %v", err)
 	}
 	requireFileContent(t, remotePath, "hello over real ssh/sftp\n")
@@ -83,7 +83,7 @@ func TestRunRemoteUploadAndDownload(t *testing.T) {
 	defer cleanup2()
 
 	downloadPath := filepath.Join(localRoot, "downloaded.txt")
-	if err := Run(remoteSrc, Endpoint{FS: local, Path: downloadPath}, Options{}); err != nil {
+	if err := Run(remoteSrc, Endpoint{FS: local, Path: downloadPath}, Config{}); err != nil {
 		t.Fatalf("download Run: %v", err)
 	}
 	requireFileContent(t, downloadPath, "hello over real ssh/sftp\n")
@@ -108,7 +108,7 @@ func TestRunRemoteUploadReplacesExistingFile(t *testing.T) {
 	remoteDst, cleanup := remoteEndpoint(t, srv, remotePath)
 	defer cleanup()
 
-	if err := Run(Endpoint{FS: local, Path: srcPath}, remoteDst, Options{}); err != nil {
+	if err := Run(Endpoint{FS: local, Path: srcPath}, remoteDst, Config{}); err != nil {
 		t.Fatalf("replace remote file: %v", err)
 	}
 	requireFileContent(t, remotePath, "replacement content\n")
@@ -132,7 +132,7 @@ func TestRunRemoteRecursiveUploadAndDownload(t *testing.T) {
 	remoteDst, cleanup := remoteEndpoint(t, srv, remoteDirPath)
 	defer cleanup()
 
-	if err := Run(Endpoint{FS: local, Path: srcDir}, remoteDst, Options{Recursive: true, Threads: 4}); err != nil {
+	if err := Run(Endpoint{FS: local, Path: srcDir}, remoteDst, Config{Recursive: true, Threads: 4}); err != nil {
 		t.Fatalf("recursive upload Run: %v", err)
 	}
 	requireTreeEqual(t, remoteDirPath, testTree)
@@ -141,7 +141,7 @@ func TestRunRemoteRecursiveUploadAndDownload(t *testing.T) {
 	defer cleanup2()
 
 	downloadDir := filepath.Join(localRoot, "downloaded")
-	if err := Run(remoteSrc, Endpoint{FS: local, Path: downloadDir}, Options{Recursive: true, Threads: 4}); err != nil {
+	if err := Run(remoteSrc, Endpoint{FS: local, Path: downloadDir}, Config{Recursive: true, Threads: 4}); err != nil {
 		t.Fatalf("recursive download Run: %v", err)
 	}
 	requireTreeEqual(t, downloadDir, testTree)
@@ -166,7 +166,7 @@ func TestRunRemoteEncryptUploadDecryptDownload(t *testing.T) {
 	remoteDst, cleanup := remoteEndpoint(t, srv, remoteDirPath)
 	defer cleanup()
 
-	err = Run(Endpoint{FS: local, Path: srcDir}, remoteDst, Options{
+	err = Run(Endpoint{FS: local, Path: srcDir}, remoteDst, Config{
 		Recursive: true,
 		Encrypt:   true,
 		Suite:     cipher.ChaCha20Poly1305,
@@ -188,7 +188,7 @@ func TestRunRemoteEncryptUploadDecryptDownload(t *testing.T) {
 	defer cleanup2()
 
 	downloadDir := filepath.Join(localRoot, "downloaded-decrypted")
-	err = Run(remoteSrc, Endpoint{FS: local, Path: downloadDir}, Options{
+	err = Run(remoteSrc, Endpoint{FS: local, Path: downloadDir}, Config{
 		Recursive: true,
 		Decrypt:   true,
 		Password:  password,
@@ -218,7 +218,7 @@ func TestRunRemoteEncryptNamesUploadDecryptDownload(t *testing.T) {
 	remoteDst, cleanup := remoteEndpoint(t, srv, remoteDirPath)
 	defer cleanup()
 
-	err = Run(Endpoint{FS: local, Path: srcDir}, remoteDst, Options{
+	err = Run(Endpoint{FS: local, Path: srcDir}, remoteDst, Config{
 		Recursive:    true,
 		Encrypt:      true,
 		EncryptNames: true,
@@ -251,7 +251,7 @@ func TestRunRemoteEncryptNamesUploadDecryptDownload(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(srcDir, "a.txt"), []byte(updated), 0o600); err != nil {
 		t.Fatalf("update local source: %v", err)
 	}
-	if err := Run(Endpoint{FS: local, Path: srcDir}, remoteDst, Options{
+	if err := Run(Endpoint{FS: local, Path: srcDir}, remoteDst, Config{
 		Recursive:    true,
 		Encrypt:      true,
 		EncryptNames: true,
@@ -274,7 +274,7 @@ func TestRunRemoteEncryptNamesUploadDecryptDownload(t *testing.T) {
 	defer cleanup2()
 
 	downloadDir := filepath.Join(localRoot, "downloaded-decrypted-names")
-	err = Run(remoteSrc, Endpoint{FS: local, Path: downloadDir}, Options{
+	err = Run(remoteSrc, Endpoint{FS: local, Path: downloadDir}, Config{
 		Recursive: true,
 		Decrypt:   true,
 		Password:  password,

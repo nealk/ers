@@ -135,7 +135,7 @@ func runCopy(c *cobra.Command, args []string) error {
 	}
 	defer closeDst()
 
-	opts := transfer.Options{
+	opts := transfer.Config{
 		Recursive:      flagRecursive,
 		FollowSymlinks: flagFollowLinks,
 		Encrypt:        flagEncrypt,
