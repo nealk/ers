@@ -38,15 +38,14 @@ details of `ers`. For build and usage, see the top-level [README](../README.md).
   binds it to being (or not being) the last chunk, so truncating or
   appending to an encrypted file is always detected on decrypt rather
   than silently producing corrupt output.
-- `--encrypt-names` hides file names, not directory structure. Each file's
-  original base name is sealed inside the container with the same AEAD key
-  (under a nonce that can never collide with content chunks). Its stored name
-  is a keyed hash of the full archive-relative path, using a separate naming
-  key derived from the password and the archive salt in `.ers-archive`.
+- `--encrypt-names` hides file and directory names. Each file's complete
+  original relative path is sealed inside the container with the same AEAD key
+  (under a nonce that can never collide with content chunks). Every stored path
+  component is a keyed hash of its archive-relative prefix, using a separate
+  naming key derived from the password and the archive salt in `.ers-archive`.
   Repeated uploads therefore replace the same opaque path without revealing
-  the original name. Subdirectory names/layout remain visible. `--decrypt`
-  authenticates and skips `.ers-archive`, recovers each embedded name, and
-  renames the output.
+  the original names. `--decrypt` authenticates and skips `.ers-archive`,
+  recovers each embedded path, and rebuilds the output tree.
 - SSH host keys are verified against `~/.ssh/known_hosts`. The
   trust-on-first-use prompt appears for exactly one case, a host that is
   not listed at all. A changed key, a key marked `@revoked`, and a
@@ -99,8 +98,11 @@ storedName = hex(HMAC-SHA256(nameKey, slash-separated-relative-path))
 ```
 
 The full relative path makes equal basenames in different directories map to
-different opaque names. The archive salt makes the same path and password map
-to unrelated names in different archives. `.ers-archive` must be retained:
+different opaque names. Directory components are obfuscated as well, using
+their full relative prefixes; the encrypted container carries the complete
+original relative file path so recursive decryption can rebuild directories.
+The archive salt makes the same path and password map to unrelated names in
+different archives. `.ers-archive` must be retained:
 if it is missing, ers refuses to add `--encrypt-names` files to a non-empty
 destination rather than creating a second namespace and possible duplicates.
 
@@ -143,7 +145,7 @@ One byte at offset 4, carrying two independent things:
 
 | Bits | Meaning |
 |------|---------|
-| low 7 | container variant: `1` = no embedded name, `2` = original file name embedded |
+| low 7 | container variant: `1` = no embedded name, `2` = original name or relative path embedded |
 | high (`0x80`) | set when the plaintext was gzip-compressed before encryption |
 
 So a plain `--encrypt` writes `0x01`, `--encrypt-names` writes `0x02`, and
@@ -166,7 +168,7 @@ When the variant is `2`, an embedded-name block comes first:
 | Size | Field |
 |-----:|-------|
 | 2 | length of the name ciphertext, tag included |
-| *N* | the file's original base name, encrypted |
+| *N* | the file's original name (or relative path for a name-hiding archive), encrypted |
 
 The 2-byte length caps an embeddable name at 65519 bytes (65535 minus the
 16-byte tag).
@@ -246,7 +248,8 @@ AEAD associated data on every content chunk.
 ### Worked example
 
 `hello world`, encrypted as `notes.txt` with `--encrypt --encrypt-names
---cypher aes256` — 115 bytes total:
+--cypher aes256` — 115 bytes total. In a recursive name-hiding archive, this
+field instead contains the file's full relative path:
 
 ```
 offset  bytes                                             meaning
@@ -331,13 +334,13 @@ there is no in-place upgrade.
 - Password-based encryption is only as strong as the password. The current
   scrypt profile uses 32 MiB of memory per derivation; choose a unique,
   high-entropy passphrase, especially for long-lived archives.
-- Source symlinks are not copied or followed. Encountering one, including
-  anywhere in a recursive tree, aborts the transfer rather than skipping it.
-  The local source-side symlink check is also separate from the subsequent
-  open, so a process that can modify the source directory concurrently could
-  replace a checked file with a symlink in between. Do not copy from a source
-  tree writable by a less-trusted local user when other files readable by the
-  ers process are sensitive.
+- Source symlinks are skipped by default and reported as warnings after the
+  transfer. `--follow-symlinks` follows them explicitly, including any target
+  outside the source tree. The local source-side symlink check is also separate
+  from the subsequent open, so a process that can modify the source directory
+  concurrently could replace a checked file with a symlink in between. Do not
+  copy from a source tree writable by a less-trusted local user when other
+  files readable by the ers process are sensitive.
 - Source entries are distinguished only as directories, symlinks, or other
   files; there is no explicit regular-file check. A FIFO can therefore block
   waiting for a writer, a device may be read as a byte stream, and a socket

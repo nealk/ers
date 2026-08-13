@@ -43,11 +43,12 @@ Flags:
 | Flag                | Description                                                        |
 |---------------------|---------------------------------------------------------------------|
 | `-r`, `--recursive` | Copy directories recursively                                       |
+| `--follow-symlinks` | Follow source symbolic links instead of skipping them               |
 | `--encrypt`         | Encrypt the file(s) client-side before writing to the destination  |
 | `--decrypt`         | Decrypt the file(s) client-side as they're read from the source    |
 | `--compress`        | Gzip-compress before encrypting; detected and decompressed automatically with `--decrypt` |
 | `--cypher <name>`   | Cipher to use: `aes128`, `aes256` (default), or `chacha20`         |
-| `--encrypt-names`   | With `--encrypt`, store files under stable password-protected opaque names and embed the original name in the container; restored automatically on `--decrypt` |
+| `--encrypt-names`   | With `--encrypt`, store every file and directory path component under a stable password-protected opaque name and embed each file's original relative path in its container; restored automatically on `--decrypt` |
 | `--allow-legacy-format` | With `--decrypt`, also read `ERS1` containers written by earlier versions (see *Container format versions*) |
 | `-v`, `--verbose`   | Print each file as it's copied                                     |
 | `-j`, `--threads <n>` | Concurrent file transfers for recursive copies (default: `1`)    |
@@ -76,10 +77,11 @@ ers user@server:/path/to/source/file.txt /path/to/local/destination --decrypt --
 # Recursively download and decrypt a whole directory
 ers -r user@server:/path/to/source/ /path/to/local/destination --decrypt --cypher aes128
 
-# Encrypt and also hide the original file names: each file is stored remotely
-# under a deterministic keyed hash of its full relative path, with its real
-# name embedded (encrypted) inside the container. Repeated uploads replace the
-# same opaque files. --decrypt restores the original names automatically.
+# Encrypt and also hide the original file and directory names: every path
+# component is stored remotely under a deterministic keyed hash of its full
+# relative path, while the original relative file path is embedded (encrypted)
+# inside the container. Repeated uploads replace the same opaque paths.
+# --decrypt restores the complete directory tree automatically.
 ers -r /path/to/source/ user@server:/path/to/destination --encrypt --encrypt-names
 ers -r user@server:/path/to/destination /path/to/restored --decrypt
 ```
@@ -105,8 +107,9 @@ limitations — see [`docs/README.md`](docs/README.md).
 - Remote-to-remote copies are not supported; one side must be local.
 - Filesystem metadata (permissions, times, ownership, xattrs) is not
   preserved; output files use mode `0600`, new directories `0700`.
-- Source symlinks are not copied or followed; encountering one aborts the
-  transfer.
+- Source symlinks are skipped by default and reported as warnings after the
+  transfer. Use `--follow-symlinks` to follow them explicitly; this can copy
+  files outside the source tree.
 - `--compress` has no limit on decompressed size; take care when
   decrypting untrusted archives.
 - Password/keyphrase prompts require an interactive terminal; there is no

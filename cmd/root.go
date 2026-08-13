@@ -18,6 +18,7 @@ import (
 
 var (
 	flagRecursive    bool
+	flagFollowLinks  bool
 	flagEncrypt      bool
 	flagDecrypt      bool
 	flagCompress     bool
@@ -50,6 +51,7 @@ Examples:
 	}
 
 	root.Flags().BoolVarP(&flagRecursive, "recursive", "r", false, "recursively copy directories")
+	root.Flags().BoolVar(&flagFollowLinks, "follow-symlinks", false, "follow symbolic links instead of skipping them")
 	root.Flags().BoolVar(&flagEncrypt, "encrypt", false, "encrypt the file(s) client-side before sending")
 	root.Flags().BoolVar(&flagDecrypt, "decrypt", false, "decrypt the file(s) client-side as they're received")
 	root.Flags().BoolVar(&flagCompress, "compress", false, "gzip-compress files before encrypting (ignored with --decrypt)")
@@ -134,17 +136,18 @@ func runCopy(c *cobra.Command, args []string) error {
 	defer closeDst()
 
 	opts := transfer.Options{
-		Recursive:    flagRecursive,
-		Encrypt:      flagEncrypt,
-		Decrypt:      flagDecrypt,
-		Compress:     flagCompress,
-		Suite:        suite,
-		Password:     password,
-		AllowLegacy:  flagAllowLegacy,
-		EncryptNames: flagEncryptNames,
-		Threads:      flagThreads,
-		Verbose:      flagVerbose,
-		Out:          os.Stdout,
+		Recursive:      flagRecursive,
+		FollowSymlinks: flagFollowLinks,
+		Encrypt:        flagEncrypt,
+		Decrypt:        flagDecrypt,
+		Compress:       flagCompress,
+		Suite:          suite,
+		Password:       password,
+		AllowLegacy:    flagAllowLegacy,
+		EncryptNames:   flagEncryptNames,
+		Threads:        flagThreads,
+		Verbose:        flagVerbose,
+		Out:            os.Stdout,
 	}
 	return transfer.Run(src, dst, opts)
 }

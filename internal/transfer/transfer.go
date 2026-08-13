@@ -26,9 +26,10 @@ type Endpoint struct {
 
 // Options controls how files are copied.
 type Options struct {
-	Recursive bool
-	Encrypt   bool
-	Decrypt   bool
+	Recursive      bool
+	FollowSymlinks bool
+	Encrypt        bool
+	Decrypt        bool
 	// Compress gzip-compresses plaintext before encryption. It is ignored
 	// during decryption because the encrypted container records whether
 	// decompression is needed.
@@ -46,12 +47,16 @@ type Options struct {
 	// original name for any file that has one embedded.
 	EncryptNames bool
 	nameKey      []byte
+	restoreNames bool
+	restoreRoot  string
 	// Threads is the maximum number of independent files copied at once during
 	// recursive transfers. Values less than one are treated as one.
 	Threads int
 
 	Verbose bool
 	Out     io.Writer
+
+	warnings *warningCollector
 }
 
 // Run copies src to dst according to opts.
@@ -64,12 +69,23 @@ func Run(src, dst Endpoint, opts Options) error {
 		opts.Out = &synchronizedWriter{writer: opts.Out}
 	}
 
+	warnings := &warningCollector{}
+	opts.warnings = warnings
+
 	srcInfo, err := src.FS.Lstat(src.Path)
 	if err != nil {
 		return fmt.Errorf("stat source %q: %w", src.Path, err)
 	}
 	if srcInfo.IsSymlink {
-		return fmt.Errorf("source %q is a symlink; refusing to follow symlinks", src.Path)
+		if !opts.FollowSymlinks {
+			warnings.add(fmt.Sprintf("skipping symlink %q", src.Path))
+			warnings.print(opts.Out)
+			return nil
+		}
+		srcInfo, err = src.FS.Stat(src.Path)
+		if err != nil {
+			return fmt.Errorf("follow source symlink %q: %w", src.Path, err)
+		}
 	}
 
 	if srcInfo.IsDir {
@@ -87,7 +103,9 @@ func Run(src, dst Endpoint, opts Options) error {
 			return fmt.Errorf("prepare destination %q: %w", dst.Path, err)
 		}
 		defer release()
-		return copyDir(src, Endpoint{FS: dstFS, Path: dst.Path}, opts)
+		err = copyDir(src, Endpoint{FS: dstFS, Path: dst.Path}, opts)
+		warnings.print(opts.Out)
+		return err
 	}
 
 	dstPath := dst.Path
@@ -109,7 +127,9 @@ func Run(src, dst Endpoint, opts Options) error {
 		defer clear(nameKey)
 		opts.nameKey = nameKey
 	}
-	return copyFile(src.FS, src.Path, dstFS, dstPath, src.FS.Base(src.Path), opts)
+	err = copyFile(src.FS, src.Path, dstFS, dstPath, src.FS.Base(src.Path), opts)
+	warnings.print(opts.Out)
+	return err
 }
 
 const nameArchiveMetadataFile = ".ers-archive"
@@ -244,6 +264,7 @@ func copyDir(src, dst Endpoint, opts Options) error {
 		}
 		defer clear(nameKey)
 		opts.nameKey = nameKey
+		opts.restoreRoot = dst.Path
 	}
 	skipNameArchiveMetadata := false
 	if opts.Decrypt {
@@ -252,14 +273,26 @@ func copyDir(src, dst Endpoint, opts Options) error {
 		if err != nil {
 			return err
 		}
+		opts.restoreNames = skipNameArchiveMetadata
+		opts.restoreRoot = dst.Path
 	}
 	workers := startFileWorkers(opts.Threads, src.FS, dst.FS, opts)
-	walkErr := walk(src.FS, src.Path, "", workers.stop, func(relPath string, info efs.FileInfo) error {
+	walkErr := walk(src.FS, src.Path, "", workers.stop, opts.FollowSymlinks, opts.warnings, func(relPath string, info efs.FileInfo) error {
 		if skipNameArchiveMetadata && relPath == nameArchiveMetadataFile {
 			return nil
 		}
 		dstPath := dst.FS.Join(dst.Path, relPath)
 		if info.IsDir {
+			if opts.Encrypt && opts.EncryptNames {
+				obfuscated, err := obfuscatedRelativePath(opts.nameKey, relPath)
+				if err != nil {
+					return err
+				}
+				dstPath = joinSlashRelative(dst.FS, dst.Path, obfuscated)
+			}
+			if opts.restoreNames {
+				return nil
+			}
 			return dst.FS.MkdirAll(dstPath)
 		}
 		return workers.submit(fileJob{
@@ -353,6 +386,26 @@ func effectiveThreads(threads int) int {
 	return threads
 }
 
+type warningCollector struct {
+	mu       sync.Mutex
+	messages []string
+}
+
+func (w *warningCollector) add(message string) {
+	w.mu.Lock()
+	w.messages = append(w.messages, message)
+	w.mu.Unlock()
+}
+
+func (w *warningCollector) print(out io.Writer) {
+	w.mu.Lock()
+	messages := append([]string(nil), w.messages...)
+	w.mu.Unlock()
+	for _, message := range messages {
+		fmt.Fprintf(out, "warning: %s\n", message)
+	}
+}
+
 type synchronizedWriter struct {
 	mu     sync.Mutex
 	writer io.Writer
@@ -367,7 +420,7 @@ func (w *synchronizedWriter) Write(p []byte) (int, error) {
 // walk visits every file and directory under root (relative path ""
 // is root itself), calling fn with a path relative to root, using
 // "/"-separated relative paths regardless of the underlying FS.
-func walk(fsys efs.FS, root, rel string, stop <-chan struct{}, fn func(relPath string, info efs.FileInfo) error) error {
+func walk(fsys efs.FS, root, rel string, stop <-chan struct{}, follow bool, warnings *warningCollector, fn func(relPath string, info efs.FileInfo) error) error {
 	select {
 	case <-stop:
 		return errFileWorkStopped
@@ -391,8 +444,17 @@ func walk(fsys efs.FS, root, rel string, stop <-chan struct{}, fn func(relPath s
 		if !safePathComponent(e.Name) {
 			return fmt.Errorf("unsafe directory entry name %q", e.Name)
 		}
+		entryPath := fsys.Join(full, e.Name)
 		if e.IsSymlink {
-			return fmt.Errorf("refusing to follow symlink %q", fsys.Join(full, e.Name))
+			if !follow {
+				warnings.add(fmt.Sprintf("skipping symlink %q", entryPath))
+				continue
+			}
+			followed, err := fsys.Stat(entryPath)
+			if err != nil {
+				return fmt.Errorf("follow symlink %q: %w", entryPath, err)
+			}
+			e = followed
 		}
 		childRel := e.Name
 		if rel != "" {
@@ -402,7 +464,7 @@ func walk(fsys efs.FS, root, rel string, stop <-chan struct{}, fn func(relPath s
 			if err := fn(childRel, e); err != nil {
 				return err
 			}
-			if err := walk(fsys, root, childRel, stop, fn); err != nil {
+			if err := walk(fsys, root, childRel, stop, follow, warnings, fn); err != nil {
 				return err
 			}
 			continue
@@ -424,17 +486,29 @@ func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath, archiveRelati
 	if srcInfo, err := srcFS.Lstat(srcPath); err != nil {
 		return fmt.Errorf("stat source %q: %w", srcPath, err)
 	} else if srcInfo.IsSymlink {
-		return fmt.Errorf("source %q is a symlink; refusing to follow symlinks", srcPath)
+		if !opts.FollowSymlinks {
+			if opts.warnings != nil {
+				opts.warnings.add(fmt.Sprintf("skipping symlink %q", srcPath))
+			}
+			return nil
+		}
+		if srcInfo, err = srcFS.Stat(srcPath); err != nil {
+			return fmt.Errorf("follow source symlink %q: %w", srcPath, err)
+		}
 	}
 
 	embedName := ""
 	if opts.Encrypt && opts.EncryptNames {
-		embedName = srcFS.Base(srcPath)
-		obfuscatedName, err := cipher.ObfuscatedName(opts.nameKey, archiveRelativePath)
+		embedName = archiveRelativePath
+		obfuscatedRel, err := obfuscatedRelativePath(opts.nameKey, archiveRelativePath)
 		if err != nil {
 			return fmt.Errorf("obfuscate name for %q: %w", srcPath, err)
 		}
-		dstPath = dstFS.Join(dstFS.Dir(dstPath), obfuscatedName)
+		if opts.restoreRoot != "" {
+			dstPath = joinSlashRelative(dstFS, opts.restoreRoot, obfuscatedRel)
+		} else {
+			dstPath = dstFS.Join(dstFS.Dir(dstPath), dstFS.Base(obfuscatedRel))
+		}
 	}
 
 	finalPath := dstPath
@@ -449,7 +523,14 @@ func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath, archiveRelati
 	}
 	defer src.Close()
 
-	dst, tempPath, err := dstFS.CreateTemp(dstFS.Dir(finalPath))
+	tempDir := dstFS.Dir(finalPath)
+	if opts.restoreNames {
+		tempDir = opts.restoreRoot
+	}
+	if err := dstFS.MkdirAll(tempDir); err != nil {
+		return fmt.Errorf("create output directory for %q: %w", finalPath, err)
+	}
+	dst, tempPath, err := dstFS.CreateTemp(tempDir)
 	if err != nil {
 		return fmt.Errorf("create temporary output for %q: %w", finalPath, err)
 	}
@@ -470,11 +551,23 @@ func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath, archiveRelati
 	}
 
 	if recoveredName != "" {
-		if !safePathComponent(recoveredName) {
-			_ = dstFS.Remove(tempPath)
-			return fmt.Errorf("refusing unsafe embedded file name %q", recoveredName)
+		if opts.restoreNames {
+			if !safeRelativePath(recoveredName) {
+				_ = dstFS.Remove(tempPath)
+				return fmt.Errorf("refusing unsafe embedded relative path %q", recoveredName)
+			}
+			finalPath = joinSlashRelative(dstFS, opts.restoreRoot, recoveredName)
+		} else {
+			if !safePathComponent(recoveredName) {
+				_ = dstFS.Remove(tempPath)
+				return fmt.Errorf("refusing unsafe embedded file name %q", recoveredName)
+			}
+			finalPath = dstFS.Join(dstFS.Dir(finalPath), recoveredName)
 		}
-		finalPath = dstFS.Join(dstFS.Dir(finalPath), recoveredName)
+	}
+	if err := dstFS.MkdirAll(dstFS.Dir(finalPath)); err != nil {
+		_ = dstFS.Remove(tempPath)
+		return fmt.Errorf("create output directory for %q: %w", finalPath, err)
 	}
 	if err := dstFS.Rename(tempPath, finalPath); err != nil {
 		_ = dstFS.Remove(tempPath)
@@ -489,6 +582,41 @@ func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath, archiveRelati
 // safePathComponent reports whether name is safe to use as one output path
 // component. It rejects empty, traversal, absolute, separator-containing, and
 // platform-volume names recovered from untrusted encrypted metadata.
+func safeRelativePath(name string) bool {
+	if name == "" || strings.HasPrefix(name, "/") || strings.ContainsAny(name, "\\\x00") {
+		return false
+	}
+	for _, part := range strings.Split(name, "/") {
+		if !safePathComponent(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func obfuscatedRelativePath(nameKey []byte, rel string) (string, error) {
+	if !safeRelativePath(rel) {
+		return "", fmt.Errorf("unsafe archive-relative path %q", rel)
+	}
+	parts := strings.Split(rel, "/")
+	for i := range parts {
+		name, err := cipher.ObfuscatedName(nameKey, strings.Join(parts[:i+1], "/"))
+		if err != nil {
+			return "", err
+		}
+		parts[i] = name
+	}
+	return strings.Join(parts, "/"), nil
+}
+
+// joinSlashRelative appends a canonical slash-separated relative path through
+// the filesystem abstraction. Converting it with filepath.FromSlash would
+// turn separators into literal backslashes when an ers client on Windows
+// writes to an SFTP server, whose paths always use slashes.
+func joinSlashRelative(fsys efs.FS, root, rel string) string {
+	return fsys.Join(append([]string{root}, strings.Split(rel, "/")...)...)
+}
+
 func safePathComponent(name string) bool {
 	return name != "" && name != "." && name != ".." &&
 		!strings.ContainsAny(name, "/\\\x00") &&
