@@ -419,14 +419,15 @@ func TestRunEncryptNamesObfuscatesAndRestoresFileNames(t *testing.T) {
 		t.Fatalf("encrypt Run: %v", err)
 	}
 
-	// None of the original base names should appear at the destination,
-	// and directory structure (subdirs) should still mirror the source.
+	// None of the original file or directory names should appear at the
+	// destination. The directory shape is preserved, but every component is
+	// opaque.
 	origNames := map[string]bool{}
 	for rel := range testTree {
 		origNames[filepath.Base(rel)] = true
 	}
-	wantDirs := map[string]bool{"sub": true, filepath.Join("sub", "subsub"): true}
-	gotDirs := map[string]bool{}
+	origDirs := map[string]bool{"sub": true, "subsub": true}
+	dirCount := 0
 	fileCount := 0
 	err = filepath.Walk(encDir, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
@@ -440,7 +441,10 @@ func TestRunEncryptNamesObfuscatesAndRestoresFileNames(t *testing.T) {
 			return err
 		}
 		if info.IsDir() {
-			gotDirs[rel] = true
+			dirCount++
+			if origDirs[info.Name()] {
+				t.Fatalf("destination directory %s still uses an original name; names were not obfuscated", rel)
+			}
 			return nil
 		}
 		if rel == nameArchiveMetadataFile {
@@ -465,10 +469,8 @@ func TestRunEncryptNamesObfuscatesAndRestoresFileNames(t *testing.T) {
 	if fileCount != len(testTree) {
 		t.Fatalf("got %d encrypted files, want %d", fileCount, len(testTree))
 	}
-	for d := range wantDirs {
-		if !gotDirs[d] {
-			t.Fatalf("expected directory %s to be preserved in encrypted output", d)
-		}
+	if dirCount != 2 {
+		t.Fatalf("got %d encrypted directories, want 2", dirCount)
 	}
 
 	err = Run(Endpoint{FS: local, Path: encDir}, Endpoint{FS: local, Path: decDir}, Options{
@@ -539,6 +541,13 @@ func TestRunEncryptNamesReusesStableNamesOnRepeatUpload(t *testing.T) {
 	requireTreeEqual(t, decDir, want)
 }
 
+func TestJoinSlashRelativeUsesDestinationFSSeparator(t *testing.T) {
+	got := joinSlashRelative(efs.NewSFTP(nil), "/archive", "opaque-dir/opaque-file")
+	if got != "/archive/opaque-dir/opaque-file" {
+		t.Fatalf("SFTP path = %q, want slash-separated path", got)
+	}
+}
+
 func TestRunEncryptNamesUsesFullRelativePath(t *testing.T) {
 	root := t.TempDir()
 	srcDir := filepath.Join(root, "src")
@@ -561,8 +570,24 @@ func TestRunEncryptNamesUsesFullRelativePath(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("encrypt Run: %v", err)
 	}
-	left := onlyDataFileName(t, filepath.Join(encDir, "left"))
-	right := onlyDataFileName(t, filepath.Join(encDir, "right"))
+	var opaqueDirs []string
+	err := filepath.Walk(encDir, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if path != encDir && info.IsDir() {
+			opaqueDirs = append(opaqueDirs, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk encrypted directories: %v", err)
+	}
+	if len(opaqueDirs) != 2 {
+		t.Fatalf("got %d encrypted directories, want 2", len(opaqueDirs))
+	}
+	left := onlyDataFileName(t, opaqueDirs[0])
+	right := onlyDataFileName(t, opaqueDirs[1])
 	if left == right {
 		t.Fatalf("equal basenames in different paths mapped to the same opaque name %q", left)
 	}
@@ -750,8 +775,15 @@ func TestRunRejectsSymlinkSourceAndDestination(t *testing.T) {
 	}
 
 	local := efs.NewLocal()
-	if err := Run(Endpoint{FS: local, Path: sourceLink}, Endpoint{FS: local, Path: filepath.Join(root, "output.txt")}, Options{}); err == nil {
-		t.Fatal("expected symlink source to be rejected")
+	var warnings bytes.Buffer
+	if err := Run(Endpoint{FS: local, Path: sourceLink}, Endpoint{FS: local, Path: filepath.Join(root, "output.txt")}, Options{Out: &warnings}); err != nil {
+		t.Fatalf("symlink source should be skipped by default: %v", err)
+	}
+	if !strings.Contains(warnings.String(), "warning: skipping symlink") {
+		t.Fatalf("missing symlink warning: %q", warnings.String())
+	}
+	if _, err := os.Stat(filepath.Join(root, "output.txt")); !os.IsNotExist(err) {
+		t.Fatalf("skipped symlink unexpectedly produced output: %v", err)
 	}
 
 	destinationLink := filepath.Join(root, "destination-link")
@@ -767,6 +799,14 @@ func TestRunRejectsSymlinkSourceAndDestination(t *testing.T) {
 	}
 	if string(got) != "target" {
 		t.Fatalf("destination symlink modified target: %q", got)
+	}
+
+	followed := filepath.Join(root, "followed.txt")
+	if err := Run(Endpoint{FS: local, Path: sourceLink}, Endpoint{FS: local, Path: followed}, Options{FollowSymlinks: true}); err != nil {
+		t.Fatalf("follow symlinks: %v", err)
+	}
+	if data, err := os.ReadFile(followed); err != nil || string(data) != "target" {
+		t.Fatalf("followed symlink output = %q, err=%v", data, err)
 	}
 }
 
