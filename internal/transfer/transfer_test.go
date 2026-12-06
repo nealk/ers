@@ -94,7 +94,7 @@ func TestRunSingleFileLocal(t *testing.T) {
 	dstPath := filepath.Join(root, "dst.txt")
 
 	local := efs.NewLocal()
-	err := Run(Endpoint{FS: local, Path: srcPath}, Endpoint{FS: local, Path: dstPath}, Options{})
+	err := Run(Endpoint{FS: local, Path: srcPath}, Endpoint{FS: local, Path: dstPath}, Config{})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -120,7 +120,7 @@ func TestRunSingleFileToDirDestination(t *testing.T) {
 	}
 
 	local := efs.NewLocal()
-	err := Run(Endpoint{FS: local, Path: srcPath}, Endpoint{FS: local, Path: dstDir}, Options{})
+	err := Run(Endpoint{FS: local, Path: srcPath}, Endpoint{FS: local, Path: dstDir}, Config{})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -141,7 +141,7 @@ func TestRunDirectoryRequiresRecursiveFlag(t *testing.T) {
 	dstDir := filepath.Join(root, "dst")
 
 	local := efs.NewLocal()
-	err := Run(Endpoint{FS: local, Path: srcDir}, Endpoint{FS: local, Path: dstDir}, Options{})
+	err := Run(Endpoint{FS: local, Path: srcDir}, Endpoint{FS: local, Path: dstDir}, Config{})
 	if err == nil {
 		t.Fatal("expected error copying a directory without Recursive, got nil")
 	}
@@ -154,7 +154,7 @@ func TestRunRecursiveCopy(t *testing.T) {
 	dstDir := filepath.Join(root, "dst")
 
 	local := efs.NewLocal()
-	err := Run(Endpoint{FS: local, Path: srcDir}, Endpoint{FS: local, Path: dstDir}, Options{Recursive: true})
+	err := Run(Endpoint{FS: local, Path: srcDir}, Endpoint{FS: local, Path: dstDir}, Config{Recursive: true})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -169,7 +169,7 @@ func TestRunRecursiveCopyWithWorkers(t *testing.T) {
 	dstDir := filepath.Join(root, "dst")
 
 	local := efs.NewLocal()
-	err := Run(Endpoint{FS: local, Path: srcDir}, Endpoint{FS: local, Path: dstDir}, Options{
+	err := Run(Endpoint{FS: local, Path: srcDir}, Endpoint{FS: local, Path: dstDir}, Config{
 		Recursive: true,
 		Threads:   4,
 	})
@@ -209,7 +209,7 @@ func TestRunWorkersStartBeforeTraversalCompletes(t *testing.T) {
 	out := &notifyingBuffer{written: make(chan struct{})}
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(Endpoint{FS: fsys, Path: srcDir}, Endpoint{FS: efs.NewLocal(), Path: filepath.Join(root, "dst")}, Options{
+		done <- Run(Endpoint{FS: fsys, Path: srcDir}, Endpoint{FS: efs.NewLocal(), Path: filepath.Join(root, "dst")}, Config{
 			Recursive: true,
 			Threads:   2,
 			Verbose:   true,
@@ -284,7 +284,7 @@ func TestRunOverwritesSameSizeTamperedFile(t *testing.T) {
 	dstPath := filepath.Join(root, "dst.txt")
 
 	local := efs.NewLocal()
-	if err := Run(Endpoint{FS: local, Path: srcPath}, Endpoint{FS: local, Path: dstPath}, Options{}); err != nil {
+	if err := Run(Endpoint{FS: local, Path: srcPath}, Endpoint{FS: local, Path: dstPath}, Config{}); err != nil {
 		t.Fatalf("first Run: %v", err)
 	}
 
@@ -304,7 +304,7 @@ func TestRunOverwritesSameSizeTamperedFile(t *testing.T) {
 		t.Fatalf("chtimes dst: %v", err)
 	}
 
-	if err := Run(Endpoint{FS: local, Path: srcPath}, Endpoint{FS: local, Path: dstPath}, Options{}); err != nil {
+	if err := Run(Endpoint{FS: local, Path: srcPath}, Endpoint{FS: local, Path: dstPath}, Config{}); err != nil {
 		t.Fatalf("second Run: %v", err)
 	}
 
@@ -327,7 +327,7 @@ func TestRunEncryptDecryptRecursiveRoundTrip(t *testing.T) {
 	local := efs.NewLocal()
 	password := []byte("s3cret test password")
 
-	err := Run(Endpoint{FS: local, Path: srcDir}, Endpoint{FS: local, Path: encDir}, Options{
+	err := Run(Endpoint{FS: local, Path: srcDir}, Endpoint{FS: local, Path: encDir}, Config{
 		Recursive: true,
 		Encrypt:   true,
 		Suite:     cipher.AES256GCM,
@@ -353,7 +353,7 @@ func TestRunEncryptDecryptRecursiveRoundTrip(t *testing.T) {
 		}
 	}
 
-	err = Run(Endpoint{FS: local, Path: encDir}, Endpoint{FS: local, Path: decDir}, Options{
+	err = Run(Endpoint{FS: local, Path: encDir}, Endpoint{FS: local, Path: decDir}, Config{
 		Recursive: true,
 		Decrypt:   true,
 		Password:  password,
@@ -374,7 +374,7 @@ func TestRunEncryptCompressDecryptRecursiveRoundTrip(t *testing.T) {
 
 	local := efs.NewLocal()
 	password := []byte("compressed test password")
-	if err := Run(Endpoint{FS: local, Path: srcDir}, Endpoint{FS: local, Path: encDir}, Options{
+	if err := Run(Endpoint{FS: local, Path: srcDir}, Endpoint{FS: local, Path: encDir}, Config{
 		Recursive: true,
 		Encrypt:   true,
 		Compress:  true,
@@ -384,7 +384,7 @@ func TestRunEncryptCompressDecryptRecursiveRoundTrip(t *testing.T) {
 		t.Fatalf("encrypt and compress Run: %v", err)
 	}
 
-	if err := Run(Endpoint{FS: local, Path: encDir}, Endpoint{FS: local, Path: decDir}, Options{
+	if err := Run(Endpoint{FS: local, Path: encDir}, Endpoint{FS: local, Path: decDir}, Config{
 		Recursive: true,
 		Decrypt:   true,
 		// Compression is determined from the encrypted header, not this
@@ -408,7 +408,7 @@ func TestRunEncryptNamesObfuscatesAndRestoresFileNames(t *testing.T) {
 	local := efs.NewLocal()
 	password := []byte("s3cret test password")
 
-	err := Run(Endpoint{FS: local, Path: srcDir}, Endpoint{FS: local, Path: encDir}, Options{
+	err := Run(Endpoint{FS: local, Path: srcDir}, Endpoint{FS: local, Path: encDir}, Config{
 		Recursive:    true,
 		Encrypt:      true,
 		EncryptNames: true,
@@ -473,7 +473,7 @@ func TestRunEncryptNamesObfuscatesAndRestoresFileNames(t *testing.T) {
 		t.Fatalf("got %d encrypted directories, want 2", dirCount)
 	}
 
-	err = Run(Endpoint{FS: local, Path: encDir}, Endpoint{FS: local, Path: decDir}, Options{
+	err = Run(Endpoint{FS: local, Path: encDir}, Endpoint{FS: local, Path: decDir}, Config{
 		Recursive: true,
 		Decrypt:   true,
 		Password:  password,
@@ -494,7 +494,7 @@ func TestRunEncryptNamesReusesStableNamesOnRepeatUpload(t *testing.T) {
 	decDir := filepath.Join(root, "dec")
 	password := []byte("stable archive password")
 	local := efs.NewLocal()
-	opts := Options{
+	opts := Config{
 		Recursive:    true,
 		Encrypt:      true,
 		EncryptNames: true,
@@ -525,7 +525,7 @@ func TestRunEncryptNamesReusesStableNamesOnRepeatUpload(t *testing.T) {
 		}
 	}
 
-	if err := Run(Endpoint{FS: local, Path: encDir}, Endpoint{FS: local, Path: decDir}, Options{
+	if err := Run(Endpoint{FS: local, Path: encDir}, Endpoint{FS: local, Path: decDir}, Config{
 		Recursive: true,
 		Decrypt:   true,
 		Password:  password,
@@ -561,7 +561,7 @@ func TestRunEncryptNamesUsesFullRelativePath(t *testing.T) {
 		}
 	}
 	encDir := filepath.Join(root, "enc")
-	if err := Run(Endpoint{FS: efs.NewLocal(), Path: srcDir}, Endpoint{FS: efs.NewLocal(), Path: encDir}, Options{
+	if err := Run(Endpoint{FS: efs.NewLocal(), Path: srcDir}, Endpoint{FS: efs.NewLocal(), Path: encDir}, Config{
 		Recursive:    true,
 		Encrypt:      true,
 		EncryptNames: true,
@@ -608,7 +608,7 @@ func TestRunEncryptNamesRefusesNonEmptyUnmarkedDestination(t *testing.T) {
 		t.Fatalf("write legacy placeholder: %v", err)
 	}
 
-	err := Run(Endpoint{FS: efs.NewLocal(), Path: src}, Endpoint{FS: efs.NewLocal(), Path: dst}, Options{
+	err := Run(Endpoint{FS: efs.NewLocal(), Path: src}, Endpoint{FS: efs.NewLocal(), Path: dst}, Config{
 		Encrypt:      true,
 		EncryptNames: true,
 		Suite:        cipher.AES256GCM,
@@ -667,7 +667,7 @@ func TestRunDecryptWrongPasswordFails(t *testing.T) {
 	decPath := filepath.Join(root, "file.dec")
 
 	local := efs.NewLocal()
-	err := Run(Endpoint{FS: local, Path: srcPath}, Endpoint{FS: local, Path: encPath}, Options{
+	err := Run(Endpoint{FS: local, Path: srcPath}, Endpoint{FS: local, Path: encPath}, Config{
 		Encrypt:  true,
 		Suite:    cipher.AES256GCM,
 		Password: []byte("right-password"),
@@ -676,7 +676,7 @@ func TestRunDecryptWrongPasswordFails(t *testing.T) {
 		t.Fatalf("encrypt Run: %v", err)
 	}
 
-	err = Run(Endpoint{FS: local, Path: encPath}, Endpoint{FS: local, Path: decPath}, Options{
+	err = Run(Endpoint{FS: local, Path: encPath}, Endpoint{FS: local, Path: decPath}, Config{
 		Decrypt:  true,
 		Password: []byte("wrong-password"),
 	})
@@ -704,7 +704,7 @@ func TestRunDecryptFailurePreservesExistingDestination(t *testing.T) {
 	}
 
 	local := efs.NewLocal()
-	err := Run(Endpoint{FS: local, Path: srcPath}, Endpoint{FS: local, Path: dstPath}, Options{
+	err := Run(Endpoint{FS: local, Path: srcPath}, Endpoint{FS: local, Path: dstPath}, Config{
 		Decrypt:  true,
 		Password: []byte("pw"),
 	})
@@ -736,7 +736,7 @@ func TestRunRejectsUnsafeEmbeddedName(t *testing.T) {
 	}
 
 	local := efs.NewLocal()
-	err := Run(Endpoint{FS: local, Path: srcPath}, Endpoint{FS: local, Path: dstPath}, Options{
+	err := Run(Endpoint{FS: local, Path: srcPath}, Endpoint{FS: local, Path: dstPath}, Config{
 		Decrypt:  true,
 		Password: []byte("pw"),
 	})
@@ -776,7 +776,7 @@ func TestRunRejectsSymlinkSourceAndDestination(t *testing.T) {
 
 	local := efs.NewLocal()
 	var warnings bytes.Buffer
-	if err := Run(Endpoint{FS: local, Path: sourceLink}, Endpoint{FS: local, Path: filepath.Join(root, "output.txt")}, Options{Out: &warnings}); err != nil {
+	if err := Run(Endpoint{FS: local, Path: sourceLink}, Endpoint{FS: local, Path: filepath.Join(root, "output.txt")}, Config{Out: &warnings}); err != nil {
 		t.Fatalf("symlink source should be skipped by default: %v", err)
 	}
 	if !strings.Contains(warnings.String(), "warning: skipping symlink") {
@@ -790,7 +790,7 @@ func TestRunRejectsSymlinkSourceAndDestination(t *testing.T) {
 	if err := os.Symlink(targetPath, destinationLink); err != nil {
 		t.Fatalf("create destination symlink: %v", err)
 	}
-	if err := Run(Endpoint{FS: local, Path: targetPath}, Endpoint{FS: local, Path: destinationLink}, Options{}); err == nil {
+	if err := Run(Endpoint{FS: local, Path: targetPath}, Endpoint{FS: local, Path: destinationLink}, Config{}); err == nil {
 		t.Fatal("expected symlink destination to be rejected")
 	}
 	got, err := os.ReadFile(targetPath)
@@ -802,7 +802,7 @@ func TestRunRejectsSymlinkSourceAndDestination(t *testing.T) {
 	}
 
 	followed := filepath.Join(root, "followed.txt")
-	if err := Run(Endpoint{FS: local, Path: sourceLink}, Endpoint{FS: local, Path: followed}, Options{FollowSymlinks: true}); err != nil {
+	if err := Run(Endpoint{FS: local, Path: sourceLink}, Endpoint{FS: local, Path: followed}, Config{FollowSymlinks: true}); err != nil {
 		t.Fatalf("follow symlinks: %v", err)
 	}
 	if data, err := os.ReadFile(followed); err != nil || string(data) != "target" {
@@ -819,7 +819,7 @@ func TestRunCreatesRestrictiveOutputPermissions(t *testing.T) {
 	}
 
 	local := efs.NewLocal()
-	if err := Run(Endpoint{FS: local, Path: srcPath}, Endpoint{FS: local, Path: dstPath}, Options{}); err != nil {
+	if err := Run(Endpoint{FS: local, Path: srcPath}, Endpoint{FS: local, Path: dstPath}, Config{}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	info, err := os.Stat(dstPath)

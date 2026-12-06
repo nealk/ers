@@ -24,8 +24,11 @@ type Endpoint struct {
 	Path string
 }
 
-// Options controls how files are copied.
-type Options struct {
+// Config controls how files are copied. It is read-only after it is
+// handed to Run: the copy engine keeps its own per-transfer state
+// (warnings, name-hiding keys) in a separate transferState so the public
+// configuration never carries mutable internals.
+type Config struct {
 	Recursive      bool
 	FollowSymlinks bool
 	Encrypt        bool
@@ -46,40 +49,46 @@ type Options struct {
 	// name (encrypted) in the container. Decrypt automatically restores the
 	// original name for any file that has one embedded.
 	EncryptNames bool
-	nameKey      []byte
-	restoreNames bool
-	restoreRoot  string
 	// Threads is the maximum number of independent files copied at once during
 	// recursive transfers. Values less than one are treated as one.
 	Threads int
 
 	Verbose bool
 	Out     io.Writer
-
-	warnings *warningCollector
 }
 
-// Run copies src to dst according to opts.
-func Run(src, dst Endpoint, opts Options) error {
-	if opts.Out == nil {
-		opts.Out = os.Stdout
+// transferState carries the per-transfer runtime state shared between the
+// recursive copy's walker and its worker goroutines. It is created once in
+// Run and fully populated before any worker starts; after that its fields
+// are only read. The warning collector guards its own slice with a mutex,
+// so concurrent adds from workers are safe.
+type transferState struct {
+	warnings     *warningCollector
+	nameKey      []byte
+	restoreNames bool
+	restoreRoot  string
+}
+
+// Run copies src to dst according to cfg.
+func Run(src, dst Endpoint, cfg Config) error {
+	if cfg.Out == nil {
+		cfg.Out = os.Stdout
 	}
-	opts.Threads = effectiveThreads(opts.Threads)
-	if opts.Threads > 1 {
-		opts.Out = &synchronizedWriter{writer: opts.Out}
+	cfg.Threads = effectiveThreads(cfg.Threads)
+	if cfg.Threads > 1 {
+		cfg.Out = &synchronizedWriter{writer: cfg.Out}
 	}
 
-	warnings := &warningCollector{}
-	opts.warnings = warnings
+	state := &transferState{warnings: &warningCollector{}}
 
 	srcInfo, err := src.FS.Lstat(src.Path)
 	if err != nil {
 		return fmt.Errorf("stat source %q: %w", src.Path, err)
 	}
 	if srcInfo.IsSymlink {
-		if !opts.FollowSymlinks {
-			warnings.add(fmt.Sprintf("skipping symlink %q", src.Path))
-			warnings.print(opts.Out)
+		if !cfg.FollowSymlinks {
+			state.warnings.add(fmt.Sprintf("skipping symlink %q", src.Path))
+			state.warnings.print(cfg.Out)
 			return nil
 		}
 		srcInfo, err = src.FS.Stat(src.Path)
@@ -89,7 +98,7 @@ func Run(src, dst Endpoint, opts Options) error {
 	}
 
 	if srcInfo.IsDir {
-		if !opts.Recursive {
+		if !cfg.Recursive {
 			return fmt.Errorf("%q is a directory; use -r to copy directories", src.Path)
 		}
 		if dstInfo, err := dst.FS.Lstat(dst.Path); err == nil && dstInfo.IsSymlink {
@@ -103,8 +112,8 @@ func Run(src, dst Endpoint, opts Options) error {
 			return fmt.Errorf("prepare destination %q: %w", dst.Path, err)
 		}
 		defer release()
-		err = copyDir(src, Endpoint{FS: dstFS, Path: dst.Path}, opts)
-		warnings.print(opts.Out)
+		err = copyDir(src, Endpoint{FS: dstFS, Path: dst.Path}, cfg, state)
+		state.warnings.print(cfg.Out)
 		return err
 	}
 
@@ -119,16 +128,16 @@ func Run(src, dst Endpoint, opts Options) error {
 		return fmt.Errorf("prepare destination %q: %w", dst.FS.Dir(dstPath), err)
 	}
 	defer release()
-	if opts.Encrypt && opts.EncryptNames {
-		nameKey, err := prepareNameArchive(dstFS, dst.FS.Dir(dstPath), opts.Password)
+	if cfg.Encrypt && cfg.EncryptNames {
+		nameKey, err := prepareNameArchive(dstFS, dst.FS.Dir(dstPath), cfg.Password)
 		if err != nil {
 			return err
 		}
 		defer clear(nameKey)
-		opts.nameKey = nameKey
+		state.nameKey = nameKey
 	}
-	err = copyFile(src.FS, src.Path, dstFS, dstPath, src.FS.Base(src.Path), opts)
-	warnings.print(opts.Out)
+	err = copyFile(src.FS, src.Path, dstFS, dstPath, src.FS.Base(src.Path), cfg, state)
+	state.warnings.print(cfg.Out)
 	return err
 }
 
@@ -253,44 +262,44 @@ func sourceHasNameArchive(fsys efs.FS, root string, password []byte) (bool, erro
 // worker error stops new work and is returned after every worker exits.
 // Run has already rejected a symlinked destination root and confined dst
 // to it, so dst.Path is known good here.
-func copyDir(src, dst Endpoint, opts Options) error {
+func copyDir(src, dst Endpoint, cfg Config, state *transferState) error {
 	if err := dst.FS.MkdirAll(dst.Path); err != nil {
 		return fmt.Errorf("create destination directory %q: %w", dst.Path, err)
 	}
-	if opts.Encrypt && opts.EncryptNames {
-		nameKey, err := prepareNameArchive(dst.FS, dst.Path, opts.Password)
+	if cfg.Encrypt && cfg.EncryptNames {
+		nameKey, err := prepareNameArchive(dst.FS, dst.Path, cfg.Password)
 		if err != nil {
 			return err
 		}
 		defer clear(nameKey)
-		opts.nameKey = nameKey
-		opts.restoreRoot = dst.Path
+		state.nameKey = nameKey
+		state.restoreRoot = dst.Path
 	}
 	skipNameArchiveMetadata := false
-	if opts.Decrypt {
+	if cfg.Decrypt {
 		var err error
-		skipNameArchiveMetadata, err = sourceHasNameArchive(src.FS, src.Path, opts.Password)
+		skipNameArchiveMetadata, err = sourceHasNameArchive(src.FS, src.Path, cfg.Password)
 		if err != nil {
 			return err
 		}
-		opts.restoreNames = skipNameArchiveMetadata
-		opts.restoreRoot = dst.Path
+		state.restoreNames = skipNameArchiveMetadata
+		state.restoreRoot = dst.Path
 	}
-	workers := startFileWorkers(opts.Threads, src.FS, dst.FS, opts)
-	walkErr := walk(src.FS, src.Path, "", workers.stop, opts.FollowSymlinks, opts.warnings, func(relPath string, info efs.FileInfo) error {
+	workers := startFileWorkers(cfg.Threads, src.FS, dst.FS, cfg, state)
+	walkErr := walk(src.FS, src.Path, "", workers.stop, cfg.FollowSymlinks, state.warnings, func(relPath string, info efs.FileInfo) error {
 		if skipNameArchiveMetadata && relPath == nameArchiveMetadataFile {
 			return nil
 		}
 		dstPath := dst.FS.Join(dst.Path, relPath)
 		if info.IsDir {
-			if opts.Encrypt && opts.EncryptNames {
-				obfuscated, err := obfuscatedRelativePath(opts.nameKey, relPath)
+			if cfg.Encrypt && cfg.EncryptNames {
+				obfuscated, err := obfuscatedRelativePath(state.nameKey, relPath)
 				if err != nil {
 					return err
 				}
 				dstPath = joinSlashRelative(dst.FS, dst.Path, obfuscated)
 			}
-			if opts.restoreNames {
+			if state.restoreNames {
 				return nil
 			}
 			return dst.FS.MkdirAll(dstPath)
@@ -329,7 +338,7 @@ type fileWorkers struct {
 // startFileWorkers starts threadCount workers that copy submitted jobs. The
 // returned pool must be finalized with wait, which closes its work queue and
 // waits for all workers before returning the first transfer error.
-func startFileWorkers(threadCount int, srcFS, dstFS efs.FS, opts Options) *fileWorkers {
+func startFileWorkers(threadCount int, srcFS, dstFS efs.FS, cfg Config, state *transferState) *fileWorkers {
 	workers := &fileWorkers{
 		work: make(chan fileJob),
 		stop: make(chan struct{}),
@@ -346,7 +355,7 @@ func startFileWorkers(threadCount int, srcFS, dstFS efs.FS, opts Options) *fileW
 					if !ok {
 						return
 					}
-					if err := copyFile(srcFS, job.srcPath, dstFS, job.dstPath, job.relPath, opts); err != nil {
+					if err := copyFile(srcFS, job.srcPath, dstFS, job.dstPath, job.relPath, cfg, state); err != nil {
 						workers.fail(err)
 						return
 					}
@@ -482,14 +491,12 @@ func walk(fsys efs.FS, root, rel string, stop <-chan struct{}, follow bool, warn
 // name with a stable keyed hash of archiveRelativePath and embeds the original
 // name in the ciphertext; decryption restores a validated embedded name before
 // the final rename.
-func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath, archiveRelativePath string, opts Options) error {
+func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath, archiveRelativePath string, cfg Config, state *transferState) error {
 	if srcInfo, err := srcFS.Lstat(srcPath); err != nil {
 		return fmt.Errorf("stat source %q: %w", srcPath, err)
 	} else if srcInfo.IsSymlink {
-		if !opts.FollowSymlinks {
-			if opts.warnings != nil {
-				opts.warnings.add(fmt.Sprintf("skipping symlink %q", srcPath))
-			}
+		if !cfg.FollowSymlinks {
+			state.warnings.add(fmt.Sprintf("skipping symlink %q", srcPath))
 			return nil
 		}
 		if srcInfo, err = srcFS.Stat(srcPath); err != nil {
@@ -498,24 +505,20 @@ func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath, archiveRelati
 	}
 
 	embedName := ""
-	if opts.Encrypt && opts.EncryptNames {
+	if cfg.Encrypt && cfg.EncryptNames {
 		embedName = archiveRelativePath
-		obfuscatedRel, err := obfuscatedRelativePath(opts.nameKey, archiveRelativePath)
+		obfuscatedRel, err := obfuscatedRelativePath(state.nameKey, archiveRelativePath)
 		if err != nil {
 			return fmt.Errorf("obfuscate name for %q: %w", srcPath, err)
 		}
-		if opts.restoreRoot != "" {
-			dstPath = joinSlashRelative(dstFS, opts.restoreRoot, obfuscatedRel)
+		if state.restoreRoot != "" {
+			dstPath = joinSlashRelative(dstFS, state.restoreRoot, obfuscatedRel)
 		} else {
 			dstPath = dstFS.Join(dstFS.Dir(dstPath), dstFS.Base(obfuscatedRel))
 		}
 	}
 
 	finalPath := dstPath
-
-	if opts.Verbose {
-		fmt.Fprintf(opts.Out, "%s -> %s\n", srcPath, finalPath)
-	}
 
 	src, err := srcFS.Open(srcPath)
 	if err != nil {
@@ -524,8 +527,8 @@ func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath, archiveRelati
 	defer src.Close()
 
 	tempDir := dstFS.Dir(finalPath)
-	if opts.restoreNames {
-		tempDir = opts.restoreRoot
+	if state.restoreNames {
+		tempDir = state.restoreRoot
 	}
 	if err := dstFS.MkdirAll(tempDir); err != nil {
 		return fmt.Errorf("create output directory for %q: %w", finalPath, err)
@@ -535,7 +538,7 @@ func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath, archiveRelati
 		return fmt.Errorf("create temporary output for %q: %w", finalPath, err)
 	}
 
-	recoveredName, err := transferContents(dst, src, opts, embedName)
+	recoveredName, err := transferContents(dst, src, cfg, embedName)
 	if err != nil {
 		_ = dst.Close()
 		_ = dstFS.Remove(tempPath)
@@ -551,12 +554,12 @@ func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath, archiveRelati
 	}
 
 	if recoveredName != "" {
-		if opts.restoreNames {
+		if state.restoreNames {
 			if !safeRelativePath(recoveredName) {
 				_ = dstFS.Remove(tempPath)
 				return fmt.Errorf("refusing unsafe embedded relative path %q", recoveredName)
 			}
-			finalPath = joinSlashRelative(dstFS, opts.restoreRoot, recoveredName)
+			finalPath = joinSlashRelative(dstFS, state.restoreRoot, recoveredName)
 		} else {
 			if !safePathComponent(recoveredName) {
 				_ = dstFS.Remove(tempPath)
@@ -573,8 +576,13 @@ func copyFile(srcFS efs.FS, srcPath string, dstFS efs.FS, dstPath, archiveRelati
 		_ = dstFS.Remove(tempPath)
 		return fmt.Errorf("finalize output %q: %w", finalPath, err)
 	}
-	if recoveredName != "" && opts.Verbose {
-		fmt.Fprintf(opts.Out, "  restored name -> %s\n", finalPath)
+	// Only report success now that the file is fully written and renamed
+	// into place; a failure above returns without printing this line.
+	if cfg.Verbose {
+		fmt.Fprintf(cfg.Out, "%s -> %s\n", srcPath, finalPath)
+	}
+	if recoveredName != "" && cfg.Verbose {
+		fmt.Fprintf(cfg.Out, "  restored name -> %s\n", finalPath)
 	}
 	return nil
 }
@@ -627,12 +635,12 @@ func safePathComponent(name string) bool {
 // dst. embedName, when non-empty, is embedded in the ciphertext during
 // encryption. The returned name is the original file name recovered
 // during decryption, if the container had one embedded ("" otherwise).
-func transferContents(dst io.Writer, src io.Reader, opts Options, embedName string) (string, error) {
+func transferContents(dst io.Writer, src io.Reader, cfg Config, embedName string) (string, error) {
 	switch {
-	case opts.Encrypt:
-		return "", cipher.Encrypt(dst, src, opts.Suite, opts.Password, embedName, opts.Compress)
-	case opts.Decrypt:
-		return cipher.Decrypt(dst, src, opts.Password, cipher.DecryptOptions{AllowLegacy: opts.AllowLegacy})
+	case cfg.Encrypt:
+		return "", cipher.Encrypt(dst, src, cfg.Suite, cfg.Password, embedName, cfg.Compress)
+	case cfg.Decrypt:
+		return cipher.Decrypt(dst, src, cfg.Password, cipher.DecryptOptions{AllowLegacy: cfg.AllowLegacy})
 	default:
 		_, err := io.Copy(dst, src)
 		return "", err
