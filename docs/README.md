@@ -358,10 +358,11 @@ there is no in-place upgrade.
   password. Name-hiding archives created by older ers versions have no
   `.ers-archive` namespace and cannot be updated in place: decrypt them and
   re-upload them to a fresh destination to migrate.
-- An embedded original name is validated before it is used as an output path
-  component, but only on the shape of the string: it rejects empty, `.`/`..`,
-  traversal, slashes, backslashes, NUL, absolute, and volume-prefixed names. It
-  does not reject Windows-reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
+- An embedded original name is validated before it is used as an output path,
+  but only on the shape of the string: relative paths may contain
+  slash-separated components, while each component rejects empty, `.`/`..`,
+  traversal, backslashes, NUL, absolute, and volume-prefixed names. It does
+  not reject Windows-reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
   `COM1`–`COM9`, `LPT1`–`LPT9`) or trailing dots/spaces, which Windows treats
   specially. A crafted container decrypted on a Windows destination could
   therefore target a device (a write to `NUL` succeeds and is discarded) or land

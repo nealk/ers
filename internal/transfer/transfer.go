@@ -45,9 +45,9 @@ type Config struct {
 	AllowLegacy bool
 
 	// EncryptNames, when used with Encrypt, stores each file under a stable
-	// keyed hash of its archive-relative path and embeds the original base
-	// name (encrypted) in the container. Decrypt automatically restores the
-	// original name for any file that has one embedded.
+	// keyed hash of its archive-relative path and embeds the original relative
+	// path (encrypted) in the container. Decrypt automatically restores the
+	// original path for any file that has one embedded.
 	EncryptNames bool
 	// Threads is the maximum number of independent files copied at once during
 	// recursive transfers. Values less than one are treated as one.
@@ -128,6 +128,14 @@ func Run(src, dst Endpoint, cfg Config) error {
 		return fmt.Errorf("prepare destination %q: %w", dst.FS.Dir(dstPath), err)
 	}
 	defer release()
+	if cfg.Decrypt {
+		// A single file may have come from a name-obfuscated tree, so its
+		// embedded name can be a relative path rather than just a basename.
+		// Restore it below the destination's parent, just as recursive
+		// decryption restores paths below its destination root.
+		state.restoreNames = true
+		state.restoreRoot = dst.FS.Dir(dstPath)
+	}
 	if cfg.Encrypt && cfg.EncryptNames {
 		nameKey, err := prepareNameArchive(dstFS, dst.FS.Dir(dstPath), cfg.Password)
 		if err != nil {
