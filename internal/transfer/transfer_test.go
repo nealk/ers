@@ -486,6 +486,61 @@ func TestRunEncryptNamesObfuscatesAndRestoresFileNames(t *testing.T) {
 	requireTreeEqual(t, decDir, testTree)
 }
 
+func TestRunSingleFileDecryptRestoresEmbeddedRelativePath(t *testing.T) {
+	root := t.TempDir()
+	srcDir := filepath.Join(root, "src")
+	srcPath := filepath.Join(srcDir, "left", "report.txt")
+	if err := os.MkdirAll(filepath.Dir(srcPath), 0o700); err != nil {
+		t.Fatalf("mkdir source: %v", err)
+	}
+	if err := os.WriteFile(srcPath, []byte("report contents\n"), 0o600); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+
+	encDir := filepath.Join(root, "enc")
+	decPath := filepath.Join(root, "out.txt")
+	password := []byte("single-file name restore password")
+	local := efs.NewLocal()
+	if err := Run(Endpoint{FS: local, Path: srcDir}, Endpoint{FS: local, Path: encDir}, Config{
+		Recursive:    true,
+		Encrypt:      true,
+		EncryptNames: true,
+		Suite:        cipher.AES256GCM,
+		Password:     password,
+	}); err != nil {
+		t.Fatalf("encrypt Run: %v", err)
+	}
+
+	paths := encryptedDataPaths(t, encDir)
+	if len(paths) != 1 {
+		t.Fatalf("got %d encrypted data files, want 1", len(paths))
+	}
+	var encryptedRel string
+	for rel := range paths {
+		encryptedRel = rel
+	}
+
+	if err := Run(
+		Endpoint{FS: local, Path: filepath.Join(encDir, filepath.FromSlash(encryptedRel))},
+		Endpoint{FS: local, Path: decPath},
+		Config{Decrypt: true, Password: password},
+	); err != nil {
+		t.Fatalf("single-file decrypt Run: %v", err)
+	}
+
+	restoredPath := filepath.Join(root, "left", "report.txt")
+	got, err := os.ReadFile(restoredPath)
+	if err != nil {
+		t.Fatalf("read restored file: %v", err)
+	}
+	if string(got) != "report contents\n" {
+		t.Fatalf("restored contents = %q, want %q", got, "report contents\n")
+	}
+	if _, err := os.Stat(decPath); !os.IsNotExist(err) {
+		t.Fatalf("placeholder destination unexpectedly exists: %v", err)
+	}
+}
+
 func TestRunEncryptNamesReusesStableNamesOnRepeatUpload(t *testing.T) {
 	root := t.TempDir()
 	srcDir := filepath.Join(root, "src")
